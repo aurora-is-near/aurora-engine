@@ -11,6 +11,14 @@ impl<K: Ord, V> FullCache<K, V> {
         self.inner.entry(k).or_insert_with(f)
     }
 
+    pub fn get(&self, k: &K) -> Option<&V> {
+        self.inner.get(k)
+    }
+
+    pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
+        self.inner.get_mut(k)
+    }
+
     pub fn contains_key(&self, k: &K) -> bool {
         self.inner.contains_key(k)
     }
