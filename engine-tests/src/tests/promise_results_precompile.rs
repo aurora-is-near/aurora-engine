@@ -1,3 +1,4 @@
+use aurora_engine::parameters::TransactionStatus;
 use aurora_engine_precompiles::promise_result::{self, costs};
 use aurora_engine_transactions::legacy::TransactionLegacy;
 use aurora_engine_types::{
@@ -30,13 +31,22 @@ fn test_promise_results_precompile() {
 
     runner.promise_results.clone_from(&promise_results);
     let result = runner
-        .submit_transaction(&signer.secret_key, transaction)
+        .submit_transaction(&signer.secret_key, transaction.clone())
         .unwrap();
 
     assert_eq!(
         utils::unwrap_success(result),
         borsh::to_vec(&promise_results).unwrap(),
     );
+
+    // View calls must not see promise results. The runner's context still contains the callback
+    // results from `submit`, so the precompile returning an empty vector (four zero bytes in
+    // Borsh) shows that the view path ignores them.
+    let sender = utils::address_from_secret_key(&signer.secret_key);
+    let view = runner
+        .view_call(&utils::as_view_call(transaction, sender))
+        .unwrap();
+    assert_eq!(view, TransactionStatus::Succeed(vec![0; 4]));
 }
 
 #[test]

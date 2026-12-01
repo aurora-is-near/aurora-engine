@@ -19,17 +19,17 @@ mod costs {
     pub(super) const PREPAID_GAS_COST: EthGas = EthGas::new(0);
 }
 
-pub struct PrepaidGas<'a, E> {
-    env: &'a E,
+pub struct PrepaidGas<'a> {
+    env: &'a dyn Env,
 }
 
-impl<'a, E> PrepaidGas<'a, E> {
-    pub const fn new(env: &'a E) -> Self {
+impl<'a> PrepaidGas<'a> {
+    pub const fn new(env: &'a dyn Env) -> Self {
         Self { env }
     }
 }
 
-impl<E: Env> Precompile for PrepaidGas<'_, E> {
+impl Precompile for PrepaidGas<'_> {
     fn required_gas(_input: &[u8]) -> Result<EthGas, ExitError> {
         Ok(costs::PREPAID_GAS_COST)
     }

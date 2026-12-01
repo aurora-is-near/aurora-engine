@@ -6,4 +6,3 @@ pub mod hashchain;
 pub mod merkle;
 #[cfg(test)]
 mod tests;
-pub mod wrapped_io;

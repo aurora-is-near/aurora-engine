@@ -65,16 +65,15 @@ pub struct DeployUpgradeParams {
     pub initialize_args: Vec<u8>,
 }
 
-pub fn fund_xcc_sub_account<I, P, E>(
+pub fn fund_xcc_sub_account<I, P>(
     io: &I,
     handler: &mut P,
-    env: &E,
+    env: &dyn Env,
     args: FundXccArgs,
 ) -> Result<(), FundXccError>
 where
     P: PromiseHandler,
     I: IO + Copy,
-    E: Env,
 {
     let current_account_id = env.current_account_id();
     let target_account_id = AccountId::try_from(format!(
@@ -379,11 +378,11 @@ pub fn set_code_version_of_address<I: IO>(io: &mut I, address: &Address, version
     io.write_storage(&key, &value_bytes);
 }
 
-pub fn withdraw_wnear_to_router<I: IO + Copy, E: Env, M: ModExpAlgorithm, H: PromiseHandler>(
+pub fn withdraw_wnear_to_router<I: IO + Copy, M: ModExpAlgorithm, H: PromiseHandler>(
     recipient: &AccountId,
     amount: Yocto,
     wnear_address: Address,
-    engine: &mut Engine<I, E, M>,
+    engine: &mut Engine<I, M>,
     handler: &mut H,
 ) -> EngineResult<(SubmitResult, Vec<PromiseId>)> {
     let mut interceptor = PromiseInterceptor::new(handler);
