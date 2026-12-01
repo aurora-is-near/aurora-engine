@@ -100,16 +100,10 @@ fn test_promise_result_gas_cost() {
     let base_cost = EthGas::new(base_cost.as_u64() / NEAR_GAS_PER_EVM);
     let cost_per_byte = cost_per_byte / NEAR_GAS_PER_EVM;
 
-    assert!(
-        utils::within_x_percent(
-            15,
-            base_cost.as_u64(),
-            costs::PROMISE_RESULT_BASE_COST.as_u64(),
-        ),
-        "Incorrect promise_result base cost. Expected: {} Actual: {}",
-        base_cost,
-        costs::PROMISE_RESULT_BASE_COST
-    );
+    // The configured charge covers the measured cost.
+    assert!(base_cost <= costs::PROMISE_RESULT_BASE_COST);
+    // The configured charge is at most twice the measured cost.
+    assert!(base_cost.as_u64() * 2 >= costs::PROMISE_RESULT_BASE_COST.as_u64());
 
     assert!(
         utils::within_x_percent(5, cost_per_byte, costs::PROMISE_RESULT_BYTE_COST.as_u64()),

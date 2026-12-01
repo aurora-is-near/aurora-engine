@@ -468,6 +468,9 @@ impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
         }
     }
 
+    /// Charges the sender for transaction gas in advance using its cached balance when available.
+    /// Reads storage on a cache miss. Use a fresh engine after changing the sender's balance
+    /// through another IO handle.
     pub fn charge_gas(
         &mut self,
         sender: &Address,
@@ -502,11 +505,12 @@ impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
             .map(Wei::new)
             .ok_or(GasPaymentError::EthAmountOverflow)?;
 
-        let new_balance = get_balance(&self.io, sender)
+        let new_balance = self
+            .balance(sender)
             .checked_sub(prepaid_amount)
             .ok_or(GasPaymentError::OutOfFund)?;
 
-        set_balance(&mut self.io, sender, &new_balance);
+        self.set_balance(sender, new_balance);
 
         self.gas_price = effective_gas_price;
 
@@ -515,6 +519,135 @@ impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
             effective_gas_price,
             priority_fee_per_gas,
         })
+    }
+
+    /// Returns unused prepaid gas to the sender and pays the reward to the relayer. Balances the
+    /// engine has already loaded are taken from the account cache instead of the storage.
+    fn refund_unused_gas(
+        &mut self,
+        sender: &Address,
+        gas_used: u64,
+        gas_result: &GasPaymentResult,
+        relayer: &Address,
+        fixed_gas: Option<EthGas>,
+    ) -> Result<(), GasPaymentError> {
+        let (refund, relayer_reward) = refund_and_reward_amounts(gas_used, gas_result, fixed_gas)?;
+
+        if !refund.is_zero() {
+            self.add_balance(sender, refund)?;
+        }
+
+        if !relayer_reward.is_zero() {
+            self.add_balance(relayer, relayer_reward)?;
+        }
+
+        Ok(())
+    }
+
+    /// Returns the balance from the account cache, falling back to the storage. Unlike
+    /// `Backend::basic`, it does not read the nonce of an account that is not cached yet.
+    fn balance(&self, address: &Address) -> Wei {
+        self.account_info_cache.borrow().get(address).map_or_else(
+            || get_balance(&self.io, address),
+            |basic| Wei::new(basic.balance),
+        )
+    }
+
+    /// Writes the balance to the storage, keeping the account cache up to date.
+    fn set_balance(&mut self, address: &Address, balance: Wei) {
+        set_balance(&mut self.io, address, &balance);
+
+        if let Some(basic) = self.account_info_cache.get_mut().get_mut(address) {
+            basic.balance = balance.raw();
+        }
+    }
+
+    fn add_balance(&mut self, address: &Address, amount: Wei) -> Result<(), BalanceOverflow> {
+        let new_balance = self
+            .balance(address)
+            .checked_add(amount)
+            .ok_or(BalanceOverflow)?;
+
+        self.set_balance(address, new_balance);
+        Ok(())
+    }
+
+    fn apply_basic(&mut self, address: &Address, current: &Basic, updated: Basic) -> usize {
+        let mut writes = 0;
+
+        if current.nonce != updated.nonce {
+            set_nonce(&mut self.io, address, &updated.nonce);
+            writes += 1;
+        }
+
+        if current.balance != updated.balance {
+            set_balance(&mut self.io, address, &Wei::new(updated.balance));
+            writes += 1;
+        }
+
+        if writes != 0
+            && let Some(cached) = self.account_info_cache.get_mut().get_mut(address)
+        {
+            *cached = updated;
+        }
+
+        writes
+    }
+
+    fn is_account_empty(&mut self, address: &Address) -> bool {
+        let Some(basic) = self.account_info_cache.get_mut().get(address) else {
+            return is_account_empty(&self.io, address);
+        };
+
+        basic.balance.is_zero()
+            && basic.nonce.is_zero()
+            && is_account_code_and_storage_empty(&self.io, address)
+    }
+
+    fn remove_account(&mut self, address: &Address, generation: u32) {
+        remove_account(&mut self.io, address, generation);
+
+        if let Some(cached) = self.account_info_cache.get_mut().get_mut(address) {
+            *cached = Basic::default();
+        }
+    }
+
+    /// Returns the storage generation of the account, reading it from the storage only once.
+    fn generation(&self, address: &Address) -> u32 {
+        *self
+            .generation_cache
+            .borrow_mut()
+            .entry(*address)
+            .or_insert_with(|| get_generation(&self.io, address))
+    }
+
+    fn apply_storage(
+        &mut self,
+        address: &Address,
+        storage: impl IntoIterator<Item = (H256, H256)>,
+        reset_storage: bool,
+    ) -> (Option<u32>, usize) {
+        let mut generation = reset_storage.then(|| {
+            let generation = get_generation(&self.io, address);
+            remove_all_storage(&mut self.io, address, generation);
+            generation + 1
+        });
+
+        let mut writes = 0;
+
+        for (index, value) in storage {
+            let generation = *generation.get_or_insert_with(|| get_generation(&self.io, address));
+
+            if value == H256::zero() {
+                remove_storage(&mut self.io, address, &index, generation);
+            } else {
+                set_storage(&mut self.io, address, &index, &value, generation);
+            }
+
+            writes += 1;
+        }
+
+        (generation, writes)
     }
 
     pub fn deploy_code_with_input<P: PromiseHandler>(
@@ -796,15 +929,10 @@ impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
     ) -> Result<Option<SubmitResult>, ContractError> {
         let message_data = FtTransferMessageData::try_from(args.msg.as_str())?;
         let amount = Wei::new_u128(args.amount.as_u128());
-        let receipient = message_data.recipient;
-        let balance = get_balance(&self.io, &receipient);
-        let new_balance = balance
-            .checked_add(amount)
-            .ok_or(errors::ERR_BALANCE_OVERFLOW)?;
+        let recipient = message_data.recipient;
+        self.add_balance(&recipient, amount)?;
 
-        set_balance(&mut self.io, &receipient, &new_balance);
-
-        sdk::log!("Mint {amount} base tokens for: {}", receipient.encode());
+        sdk::log!("Mint {amount} base tokens for: {}", recipient.encode());
 
         Ok(None)
     }
@@ -1031,7 +1159,7 @@ pub fn submit_with_alt_modexp<
     P: PromiseHandler,
     M: ModExpAlgorithm + 'static,
 >(
-    mut io: I,
+    io: I,
     env: &E,
     args: &SubmitArgs,
     state: EngineState,
@@ -1079,7 +1207,11 @@ pub fn submit_with_alt_modexp<
 
     sdk::log!("signer_address {:?}", sender);
 
-    check_nonce(&io, &sender, &transaction.nonce)?;
+    let mut engine: Engine<_, _, M> =
+        Engine::new_with_state(state, sender, current_account_id, io, env);
+    let sender_basic = engine.basic(sender.raw());
+
+    check_nonce(&sender_basic.nonce, &transaction.nonce)?;
 
     // Check that fixed gas is not greater than the gas limit from the transaction.
     if fixed_gas.is_some_and(|gas| gas.as_u256() > transaction.gas_limit) {
@@ -1109,9 +1241,6 @@ pub fn submit_with_alt_modexp<
         return Err(EngineErrorKind::MaxPriorityGasFeeTooLarge.into());
     }
 
-    let mut engine: Engine<_, _, M> =
-        Engine::new_with_state(state, sender, current_account_id, io, env);
-
     let sender_code = engine.code(sender.raw());
     // EIP-7702 - check if it's delegated designation. If it's a delegation designation, then,
     // even if `caller_code` is non-empty, the transaction should be executed.
@@ -1132,7 +1261,7 @@ pub fn submit_with_alt_modexp<
 
     // Must follow the gas prepayment, which the error discards by failing the NEAR receipt.
     #[cfg(feature = "contract")]
-    check_value_coverage(&io, &transaction)?;
+    check_value_coverage(engine.balance(&sender), &transaction)?;
 
     let gas_limit = transaction
         .gas_limit
@@ -1175,18 +1304,18 @@ pub fn submit_with_alt_modexp<
         Err(engine_err) => engine_err.gas_used,
     };
 
-    refund_unused_gas(
-        &mut io,
-        &sender,
-        gas_used,
-        &prepaid_amount,
-        &relayer_address,
-        fixed_gas,
-    )
-    .map_err(|e| EngineError {
-        gas_used,
-        kind: EngineErrorKind::GasPayment(e),
-    })?;
+    engine
+        .refund_unused_gas(
+            &sender,
+            gas_used,
+            &prepaid_amount,
+            &relayer_address,
+            fixed_gas,
+        )
+        .map_err(|e| EngineError {
+            gas_used,
+            kind: EngineErrorKind::GasPayment(e),
+        })?;
 
     // return result to user
     result
@@ -1288,47 +1417,33 @@ pub fn get_authorizer<I: IO + Copy>(io: &I) -> EngineAuthorizer {
         .map_or_default(|state| EngineAuthorizer::from_accounts(once(state.owner_id)))
 }
 
-pub fn refund_unused_gas<I: IO>(
-    io: &mut I,
-    sender: &Address,
+/// Returns the amount to refund to the sender and the reward of the relayer.
+fn refund_and_reward_amounts(
     gas_used: u64,
     gas_result: &GasPaymentResult,
-    relayer: &Address,
     fixed_gas: Option<EthGas>,
-) -> Result<(), GasPaymentError> {
+) -> Result<(Wei, Wei), GasPaymentError> {
     if gas_result.effective_gas_price.is_zero() {
-        return Ok(());
+        return Ok((Wei::zero(), Wei::zero()));
     }
 
-    let (refund, relayer_reward) = {
-        let gas_to_wei = |price: U256| {
-            fixed_gas
-                .map_or_else(|| gas_used.into(), EthGas::as_u256)
-                .checked_mul(price)
-                .map(Wei::new)
-                .ok_or(GasPaymentError::EthAmountOverflow)
-        };
-
-        let spent_amount = gas_to_wei(gas_result.effective_gas_price)?;
-        let reward_amount = gas_to_wei(gas_result.priority_fee_per_gas)?;
-
-        let refund = gas_result
-            .prepaid_amount
-            .checked_sub(spent_amount)
-            .ok_or(GasPaymentError::EthAmountOverflow)?;
-
-        (refund, reward_amount)
+    let gas_to_wei = |price: U256| {
+        fixed_gas
+            .map_or_else(|| gas_used.into(), EthGas::as_u256)
+            .checked_mul(price)
+            .map(Wei::new)
+            .ok_or(GasPaymentError::EthAmountOverflow)
     };
 
-    if !refund.is_zero() {
-        add_balance(io, sender, refund)?;
-    }
+    let spent_amount = gas_to_wei(gas_result.effective_gas_price)?;
+    let reward_amount = gas_to_wei(gas_result.priority_fee_per_gas)?;
 
-    if !relayer_reward.is_zero() {
-        add_balance(io, relayer, relayer_reward)?;
-    }
+    let refund = gas_result
+        .prepaid_amount
+        .checked_sub(spent_amount)
+        .ok_or(GasPaymentError::EthAmountOverflow)?;
 
-    Ok(())
+    Ok((refund, reward_amount))
 }
 
 #[must_use]
@@ -1466,17 +1581,10 @@ pub fn remove_nonce<I: IO>(io: &mut I, address: &Address) {
     io.remove_storage(&address_to_key(KeyPrefix::Nonce, address));
 }
 
-/// Checks the nonce to ensure that the address matches the transaction
-/// nonce.
+/// Checks the nonce to ensure that the address matches the transaction nonce.
 #[inline]
-pub fn check_nonce<I: IO>(
-    io: &I,
-    address: &Address,
-    transaction_nonce: &U256,
-) -> Result<(), EngineErrorKind> {
-    let account_nonce = get_nonce(io, address);
-
-    if transaction_nonce != &account_nonce {
+fn check_nonce(account_nonce: &U256, transaction_nonce: &U256) -> Result<(), EngineErrorKind> {
+    if transaction_nonce != account_nonce {
         return Err(EngineErrorKind::IncorrectNonce(format!(
             "ERR_INCORRECT_NONCE: ac: {account_nonce}, tx: {transaction_nonce}"
         )));
@@ -1507,14 +1615,11 @@ fn check_init_code_size(transaction: &NormalizedEthTransaction) -> Result<(), En
 /// failure could be replayed.
 #[cfg(feature = "contract")]
 #[inline]
-fn check_value_coverage<I: IO>(
-    io: &I,
+fn check_value_coverage(
+    balance: Wei,
     transaction: &NormalizedEthTransaction,
 ) -> Result<(), EngineErrorKind> {
-    if transaction.to.is_none()
-        && !transaction.value.is_zero()
-        && get_balance(io, &transaction.address) < transaction.value
-    {
+    if transaction.to.is_none() && !transaction.value.is_zero() && balance < transaction.value {
         return Err(EngineErrorKind::GasPayment(GasPaymentError::OutOfFund));
     }
 
@@ -1524,13 +1629,6 @@ fn check_value_coverage<I: IO>(
 pub fn get_nonce<I: IO>(io: &I, address: &Address) -> U256 {
     io.read_u256(&address_to_key(KeyPrefix::Nonce, address))
         .unwrap_or_else(|_| U256::zero())
-}
-
-#[cfg(test)]
-pub fn increment_nonce<I: IO>(io: &mut I, address: &Address) {
-    let account_nonce = get_nonce(io, address);
-    let new_nonce = account_nonce.saturating_add(U256::one());
-    set_nonce(io, address, &new_nonce);
 }
 
 #[must_use]
@@ -1675,7 +1773,11 @@ pub fn storage_has_key<I: IO>(io: &I, address: &Address, key: &H256, generation:
 pub fn is_account_empty<I: IO>(io: &I, address: &Address) -> bool {
     get_balance(io, address).is_zero()
         && get_nonce(io, address).is_zero()
-        && get_code_size(io, address) == 0
+        && is_account_code_and_storage_empty(io, address)
+}
+
+fn is_account_code_and_storage_empty<I: IO>(io: &I, address: &Address) -> bool {
+    get_code_size(io, address) == 0
         && !storage_has_key(io, address, &H256::zero(), get_generation(io, address))
 }
 
@@ -2017,11 +2119,7 @@ impl<I: IO + Copy, E: Env, M: ModExpAlgorithm> Backend for Engine<'_, I, E, M> {
     /// Get storage value of address at index.
     fn storage(&self, address: H160, index: H256) -> H256 {
         let address = Address::new(address);
-        let generation = *self
-            .generation_cache
-            .borrow_mut()
-            .entry(address)
-            .or_insert_with(|| get_generation(&self.io, &address));
+        let generation = self.generation(&address);
 
         *self
             .contract_storage_cache
@@ -2046,11 +2144,7 @@ impl<I: IO + Copy, E: Env, M: ModExpAlgorithm> Backend for Engine<'_, I, E, M> {
         {
             return false;
         }
-        let generation = *self
-            .generation_cache
-            .borrow_mut()
-            .entry(address)
-            .or_insert_with(|| get_generation(&self.io, &address));
+        let generation = self.generation(&address);
         !storage_has_key(&self.io, &address, &index, generation)
     }
 
@@ -2098,50 +2192,37 @@ impl<J: IO + Copy, E: Env, M: ModExpAlgorithm> ApplyBackend for Engine<'_, J, E,
                     });
 
                     let address = Address::new(address);
-                    let generation = get_generation(&self.io, &address);
-
-                    if current_basic.nonce != basic.nonce {
-                        set_nonce(&mut self.io, &address, &basic.nonce);
-                        writes_counter += 1;
-                    }
-                    if current_basic.balance != basic.balance {
-                        set_balance(&mut self.io, &address, &Wei::new(basic.balance));
-                        writes_counter += 1;
-                    }
+                    writes_counter += self.apply_basic(&address, &current_basic, basic);
 
                     if let Some(code) = code {
                         set_code(&mut self.io, &address, &code);
                         code_bytes_written = code.len();
-                        sdk::log!("code_write_at_address {:?} {}", address, code_bytes_written);
+                        sdk::log!("code_write_at_address {address:?} {code_bytes_written}");
                     }
 
-                    let next_generation = if reset_storage {
-                        remove_all_storage(&mut self.io, &address, generation);
-                        generation + 1
-                    } else {
-                        generation
-                    };
+                    let (mut generation, storage_writes) =
+                        self.apply_storage(&address, storage, reset_storage);
 
-                    for (index, value) in storage {
-                        if value == H256::default() {
-                            remove_storage(&mut self.io, &address, &index, next_generation);
-                        } else {
-                            set_storage(&mut self.io, &address, &index, &value, next_generation);
-                        }
-                        writes_counter += 1;
-                    }
+                    writes_counter += storage_writes;
 
                     // We only need to remove the account if:
                     // 1. we are supposed to delete an empty account
-                    // 2. the account is empty
-                    // 3. we didn't already clear out the storage (because if we did then there is
+                    // 2. we didn't already clear out the storage (because if we did then there is
                     //    nothing to do)
-                    if delete_empty
-                        && is_account_empty(&self.io, &address)
-                        && generation == next_generation
-                    {
-                        remove_account(&mut self.io, &address, generation);
+                    // 3. the account is empty. The balance and the nonce are known at this point,
+                    //    so the storage is read only for an account without both of them.
+                    if delete_empty && !reset_storage && self.is_account_empty(&address) {
+                        let current_generation =
+                            generation.unwrap_or_else(|| get_generation(&self.io, &address));
+                        self.remove_account(&address, current_generation);
+                        generation = Some(current_generation + 1);
                         writes_counter += 1;
+                    }
+
+                    if let Some(generation) = generation
+                        && let Some(cached) = self.generation_cache.get_mut().get_mut(&address)
+                    {
+                        *cached = generation;
                     }
                 }
                 Apply::Delete { address } => {
@@ -2150,11 +2231,15 @@ impl<J: IO + Copy, E: Env, M: ModExpAlgorithm> ApplyBackend for Engine<'_, J, E,
 
                     let address = Address::new(address);
                     let generation = get_generation(&self.io, &address);
-                    remove_account(&mut self.io, &address, generation);
+                    self.remove_account(&address, generation);
+                    self.generation_cache.get_mut().remove(&address);
+
                     writes_counter += 1;
                 }
             }
         }
+        // Cached slot values belong to the state before this apply.
+        *self.contract_storage_cache.get_mut() = FullCache::default();
         match accounting.net() {
             // Net loss is possible if `SELFDESTRUCT(self)` calls are made.
             accounting::Net::Zero | accounting::Net::Lost(_) => (),
@@ -2279,6 +2364,12 @@ mod tests {
     use aurora_engine_types::parameters::engine::RelayerKeyArgs;
     use aurora_engine_types::types::{Balance, NearGas, RawU256, make_address};
     use std::cell::RefCell;
+
+    fn increment_nonce<I: IO>(io: &mut I, address: &Address) {
+        let account_nonce = get_nonce(io, address);
+        let new_nonce = account_nonce.saturating_add(U256::one());
+        set_nonce(io, address, &new_nonce);
+    }
 
     #[test]
     fn test_view_call_to_empty_contract_without_input_returns_empty_data() {
@@ -2642,8 +2733,7 @@ mod tests {
     #[test]
     fn test_deploying_token_succeeds() {
         let env = Fixed::default();
-        let origin =
-            aurora_engine_sdk::types::near_account_to_evm_address(&env.predecessor_account_id());
+        let origin = near_account_to_evm_address(&env.predecessor_account_id());
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &origin, Wei::new_u64(22000)).unwrap();
@@ -2861,6 +2951,83 @@ mod tests {
         assert_eq!(expected_value, actual_value);
     }
 
+    #[test_case::test_case(false; "write")]
+    #[test_case::test_case(true; "reset and write")]
+    fn test_apply_uses_current_storage_generation(reset_storage: bool) {
+        let address = Address::zero();
+        let env = Fixed::default();
+        let storage = RefCell::new(Storage::default());
+        let mut io = StoragePointer(&storage);
+        let mut engine: Engine<_, _> = Engine::new_with_state(
+            EngineState::default(),
+            address,
+            AccountId::default(),
+            io,
+            &env,
+        );
+        let key = H256::repeat_byte(1);
+        let old_value = H256::repeat_byte(2);
+        let new_value = H256::repeat_byte(3);
+        set_storage(&mut io, &address, &key, &old_value, 0);
+        assert_eq!(engine.storage(address.raw(), key), old_value);
+
+        // Advance the generation through a second handle to the backing storage.
+        set_generation(&mut io, &address, 1);
+        engine.apply(
+            [Apply::Modify {
+                address: address.raw(),
+                basic: Basic::default(),
+                code: None,
+                storage: [(key, new_value)],
+                reset_storage,
+            }],
+            Vec::<Log>::new(),
+            false,
+        );
+
+        let generation = 1 + u32::from(reset_storage);
+        assert_eq!(get_generation(&io, &address), generation);
+        assert_eq!(get_storage(&io, &address, &key, generation), new_value);
+        assert_eq!(engine.storage(address.raw(), key), new_value);
+    }
+
+    #[test]
+    fn test_is_account_empty_matches_storage_with_and_without_cached_basic() {
+        let env = Fixed::default();
+        let storage = RefCell::new(Storage::default());
+        let mut io = StoragePointer(&storage);
+        let empty = Address::zero();
+        let funded = make_address(1, 1);
+        let used = make_address(1, 2);
+        let contract = make_address(1, 3);
+        let with_storage = make_address(1, 4);
+        set_balance(&mut io, &funded, &Wei::new_u64(1));
+        set_nonce(&mut io, &used, &U256::one());
+        set_code(&mut io, &contract, &[1]);
+        set_generation(&mut io, &with_storage, 1);
+        set_storage(
+            &mut io,
+            &with_storage,
+            &H256::zero(),
+            &H256::repeat_byte(1),
+            1,
+        );
+        let mut engine: Engine<_, _> = Engine::new_with_state(
+            EngineState::default(),
+            empty,
+            AccountId::default(),
+            io,
+            &env,
+        );
+
+        for address in [empty, funded, used, contract, with_storage] {
+            let expected = is_account_empty(&io, &address);
+            assert_eq!(engine.is_account_empty(&address), expected);
+            engine.basic(address.raw());
+            assert_eq!(engine.is_account_empty(&address), expected);
+        }
+    }
+
     #[test]
     fn test_storage_is_empty_with_cache() {
         let origin = Address::zero();
@@ -2964,10 +3131,16 @@ mod tests {
     #[test]
     fn test_refund_free_effective_gas_does_nothing() {
         let origin = Address::zero();
+        let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
-        let mut io = StoragePointer(&storage);
-        let expected_state = EngineState::default();
-        state::set_state(&mut io, &expected_state).unwrap();
+        let io = StoragePointer(&storage);
+        let mut engine: Engine<_, _> = Engine::new_with_state(
+            EngineState::default(),
+            origin,
+            AccountId::default(),
+            io,
+            &env,
+        );
         let relayer = make_address(1, 1);
         let gas_result = GasPaymentResult {
             prepaid_amount: Wei::default(),
@@ -2975,16 +3148,25 @@ mod tests {
             priority_fee_per_gas: U256::zero(),
         };
 
-        refund_unused_gas(&mut io, &origin, 1000, &gas_result, &relayer, None).unwrap();
+        engine
+            .refund_unused_gas(&origin, 1000, &gas_result, &relayer, None)
+            .unwrap();
     }
 
     #[test]
     fn test_refund_gas_pays_expected_amount() {
         let origin = Address::zero();
+        let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
-        let mut io = StoragePointer(&storage);
-        let expected_state = EngineState::default();
-        state::set_state(&mut io, &expected_state).unwrap();
+        let io = StoragePointer(&storage);
+        let mut engine: Engine<_, _> = Engine::new_with_state(
+            EngineState::default(),
+            origin,
+            AccountId::default(),
+            io,
+            &env,
+        );
+        assert_eq!(engine.basic(origin.raw()).balance, U256::zero());
         let relayer = make_address(1, 1);
         let gas_result = GasPaymentResult {
             prepaid_amount: Wei::new_u64(8000),
@@ -2993,11 +3175,14 @@ mod tests {
         };
         let gas_used = 4000;
 
-        refund_unused_gas(&mut io, &origin, gas_used, &gas_result, &relayer, None).unwrap();
+        engine
+            .refund_unused_gas(&origin, gas_used, &gas_result, &relayer, None)
+            .unwrap();
 
         let actual_refund = get_balance(&io, &origin);
         let expected_refund = Wei::new_u64(gas_used);
         assert_eq!(expected_refund, actual_refund);
+        assert_eq!(engine.basic(origin.raw()).balance, expected_refund.raw());
 
         let actual_refund = get_balance(&io, &relayer);
         let expected_refund = Wei::new_u64(gas_used * 2);
@@ -3007,10 +3192,16 @@ mod tests {
     #[test]
     fn test_refund_fixed_gas_pays_expected_amount() {
         let origin = Address::zero();
+        let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
-        let mut io = StoragePointer(&storage);
-        let expected_state = EngineState::default();
-        state::set_state(&mut io, &expected_state).unwrap();
+        let io = StoragePointer(&storage);
+        let mut engine: Engine<_, _> = Engine::new_with_state(
+            EngineState::default(),
+            origin,
+            AccountId::default(),
+            io,
+            &env,
+        );
         let relayer = make_address(1, 1);
         let gas_result = GasPaymentResult {
             prepaid_amount: Wei::new_u64(8000),
@@ -3020,7 +3211,9 @@ mod tests {
         let gas_used = 4000;
         let fixed_gas = Some(EthGas::new(7000));
 
-        refund_unused_gas(&mut io, &origin, gas_used, &gas_result, &relayer, fixed_gas).unwrap();
+        engine
+            .refund_unused_gas(&origin, gas_used, &gas_result, &relayer, fixed_gas)
+            .unwrap();
 
         let actual_refund = get_balance(&io, &origin);
         let expected_refund = Wei::new_u64(1000);
@@ -3032,13 +3225,122 @@ mod tests {
     }
 
     #[test]
+    fn test_engine_refund_gas_to_sender_which_is_relayer() {
+        let origin = Address::zero();
+        let env = Fixed::default();
+        let storage = RefCell::new(Storage::default());
+        let mut io = StoragePointer(&storage);
+        add_balance(&mut io, &origin, Wei::new_u64(1000)).unwrap();
+        let mut engine: Engine<_, _> = Engine::new_with_state(
+            EngineState::default(),
+            origin,
+            AccountId::default(),
+            io,
+            &env,
+        );
+        assert_eq!(engine.basic(origin.raw()).balance, U256::from(1000));
+        let gas_result = GasPaymentResult {
+            prepaid_amount: Wei::new_u64(8000),
+            effective_gas_price: 1.into(),
+            priority_fee_per_gas: 2.into(),
+        };
+        let gas_used = 4000;
+
+        engine
+            .refund_unused_gas(&origin, gas_used, &gas_result, &origin, None)
+            .unwrap();
+
+        // The refund and the reward are both added to the same balance.
+        let expected_balance = 1000 + gas_used + gas_used * 2;
+        assert_eq!(get_balance(&io, &origin), Wei::new_u64(expected_balance));
+        assert_eq!(
+            engine.basic(origin.raw()).balance,
+            U256::from(expected_balance)
+        );
+    }
+
+    #[test]
+    fn test_charge_gas_keeps_cached_balance_in_sync() {
+        let origin = Address::zero();
+        let env = Fixed::default();
+        let storage = RefCell::new(Storage::default());
+        let mut io = StoragePointer(&storage);
+        add_balance(&mut io, &origin, Wei::new_u64(1000)).unwrap();
+        let mut engine: Engine<_, _> = Engine::new_with_state(
+            EngineState::default(),
+            origin,
+            AccountId::default(),
+            io,
+            &env,
+        );
+        // Makes the engine cache the balance of the sender.
+        assert_eq!(engine.basic(origin.raw()).balance, U256::from(1000));
+        let transaction = NormalizedEthTransaction {
+            address: origin,
+            chain_id: None,
+            nonce: U256::default(),
+            gas_limit: 100.into(),
+            max_priority_fee_per_gas: 1.into(),
+            max_fee_per_gas: 1.into(),
+            to: None,
+            value: Wei::default(),
+            data: vec![],
+            access_list: vec![],
+            authorization_list: vec![],
+        };
+
+        engine
+            .charge_gas(&origin, &transaction, None, None)
+            .unwrap();
+        assert_eq!(get_balance(&io, &origin), Wei::new_u64(900));
+
+        engine.add_balance(&origin, Wei::new_u64(80)).unwrap();
+
+        // The next charge starts from the cached balance and updates both storage and the cache.
+        engine
+            .charge_gas(&origin, &transaction, None, None)
+            .unwrap();
+        let expected_balance = Wei::new_u64(880);
+        assert_eq!(get_balance(&io, &origin), expected_balance);
+        assert_eq!(engine.basic(origin.raw()).balance, expected_balance.raw());
+    }
+
+    #[test]
+    fn test_receive_base_tokens_updates_cached_balance() {
+        let origin = Address::zero();
+        let recipient = make_address(1, 1);
+        let env = Fixed::default();
+        let storage = RefCell::new(Storage::default());
+        let mut io = StoragePointer(&storage);
+        add_balance(&mut io, &recipient, Wei::new_u64(1000)).unwrap();
+        let mut engine: Engine<_, _> = Engine::new_with_state(
+            EngineState::default(),
+            origin,
+            AccountId::default(),
+            io,
+            &env,
+        );
+        assert_eq!(engine.basic(recipient.raw()).balance, U256::from(1000));
+        let args = FtOnTransferArgs {
+            sender_id: "sender.near".parse().unwrap(),
+            amount: Balance::new(500),
+            msg: recipient.encode().to_string(),
+        };
+
+        engine.receive_base_tokens(&args).unwrap();
+
+        assert_eq!(get_balance(&io, &recipient), Wei::new_u64(1500));
+        assert_eq!(engine.basic(recipient.raw()).balance, U256::from(1500));
+    }
+
+    #[test]
     fn test_check_nonce_with_increment_succeeds() {
         let origin = Address::zero();
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
 
         increment_nonce(&mut io, &origin);
-        check_nonce(&io, &origin, &U256::from(1u64)).unwrap();
+        check_nonce(&get_nonce(&io, &origin), &1.into()).unwrap();
     }
 
     #[test]
@@ -3048,7 +3350,7 @@ mod tests {
         let mut io = StoragePointer(&storage);
 
         increment_nonce(&mut io, &origin);
-        let actual_error_kind = check_nonce(&io, &origin, &U256::from(0u64)).unwrap_err();
+        let actual_error_kind = check_nonce(&get_nonce(&io, &origin), &0.into()).unwrap_err();
 
         assert_eq!(
             actual_error_kind.as_bytes(),
