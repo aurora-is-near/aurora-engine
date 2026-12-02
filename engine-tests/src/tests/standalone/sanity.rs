@@ -35,7 +35,7 @@ fn test_deploy_code() {
         used_gas: NearGas::new(0),
     };
     let mut handler = PromiseTracker::default();
-    let mut engine: engine::Engine<_, _> =
+    let mut engine: engine::Engine<_> =
         engine::Engine::new_with_state(state, origin, owner_id, io, &env);
     let code_to_deploy = vec![1, 2, 3, 4, 5, 6];
     let result = engine.deploy_code(

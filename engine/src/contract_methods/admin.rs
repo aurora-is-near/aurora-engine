@@ -35,12 +35,12 @@ use function_name::named;
 
 use crate::{
     contract_methods::{
-        ContractError, predecessor_address, require_key_manager_only, require_owner_only,
-        require_paused, require_running,
+        ContractError, parse_arr20_input, parse_borsh_input, predecessor_address,
+        require_key_manager_only, require_owner_only, require_paused, require_running,
     },
     engine::{self, Engine},
     errors,
-    hashchain::with_hashchain,
+    hashchain::{Tracked, with_hashchain, with_hashchain_without_input},
     pausables::{
         Authorizer, EngineAuthorizer, EnginePrecompilesPauser, PausedPrecompilesChecker,
         PausedPrecompilesManager, PrecompileFlags,
@@ -54,7 +54,7 @@ const GAS_FOR_STATE_MIGRATION: NearGas = NearGas::new(50_000_000_000_000);
 const GAS_FOR_STORING_RELAYER_KEY: NearGas = NearGas::new(5_000_000_000_000);
 
 #[named]
-pub fn new<I: IO + Copy, E: Env>(mut io: I, env: &E) -> Result<(), ContractError> {
+pub fn new<I: IO + Copy>(mut io: I, env: &dyn Env) -> Result<(), ContractError> {
     if state::get_state(&io).is_ok() {
         return Err(b"ERR_ALREADY_INITIALIZED".into());
     }
@@ -102,14 +102,14 @@ pub fn get_owner<I: IO + Copy>(mut io: I) -> Result<(), ContractError> {
 }
 
 #[named]
-pub fn set_owner<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+pub fn set_owner<I: IO + Copy>(io: I, env: &dyn Env) -> Result<(), ContractError> {
+    with_hashchain(io, env, function_name!(), |mut io, input| {
         let mut state = state::get_state(&io)?;
 
         require_running(&state)?;
         require_owner_only(&state, &env.predecessor_account_id())?;
 
-        let args: SetOwnerArgs = io.read_input_borsh()?;
+        let args: SetOwnerArgs = parse_borsh_input(input)?;
         if state.owner_id == args.new_owner {
             return Err(errors::ERR_SAME_OWNER.into());
         }
@@ -117,7 +117,7 @@ pub fn set_owner<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), ContractErr
         state.owner_id = args.new_owner;
         state::set_state(&mut io, &state)?;
 
-        Ok(())
+        Ok(Tracked::empty())
     })
 }
 
@@ -133,15 +133,15 @@ pub fn get_upgrade_delay_blocks<I: IO + Copy>(mut io: I) -> Result<(), ContractE
 }
 
 #[named]
-pub fn set_upgrade_delay_blocks<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+pub fn set_upgrade_delay_blocks<I: IO + Copy>(io: I, env: &dyn Env) -> Result<(), ContractError> {
+    with_hashchain(io, env, function_name!(), |mut io, input| {
         let mut state = state::get_state(&io)?;
         require_running(&state)?;
         require_owner_only(&state, &env.predecessor_account_id())?;
-        let args: SetUpgradeDelayBlocksArgs = io.read_input_borsh()?;
+        let args: SetUpgradeDelayBlocksArgs = parse_borsh_input(input)?;
         state.upgrade_delay_blocks = args.upgrade_delay_blocks;
         state::set_state(&mut io, &state)?;
-        Ok(())
+        Ok(Tracked::empty())
     })
 }
 
@@ -152,24 +152,24 @@ pub fn get_upgrade_index<I: IO + Copy>(mut io: I) -> Result<(), ContractError> {
 }
 
 #[named]
-pub fn stage_upgrade<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+pub fn stage_upgrade<I: IO + Copy>(io: I, env: &dyn Env) -> Result<(), ContractError> {
+    with_hashchain(io, env, function_name!(), |mut io, input| {
         let state = state::get_state(&io)?;
         require_running(&state)?;
         let delay_block_height = env.block_height() + state.upgrade_delay_blocks;
         require_owner_only(&state, &env.predecessor_account_id())?;
-        io.read_input_and_store(&storage::bytes_to_key(KeyPrefix::Config, CODE_KEY));
+        io.write_storage(&storage::bytes_to_key(KeyPrefix::Config, CODE_KEY), input);
         io.write_storage(
             &storage::bytes_to_key(KeyPrefix::Config, CODE_STAGE_KEY),
             &delay_block_height.to_le_bytes(),
         );
-        Ok(())
+        Ok(Tracked::empty())
     })
 }
 
-pub fn upgrade<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn upgrade<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<(), ContractError> {
     let state = state::get_state(&io)?;
@@ -207,25 +207,25 @@ pub fn upgrade<I: IO + Copy, E: Env, H: PromiseHandler>(
 }
 
 #[named]
-pub fn resume_precompiles<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |io| {
+pub fn resume_precompiles<I: IO + Copy>(io: I, env: &dyn Env) -> Result<(), ContractError> {
+    with_hashchain(io, env, function_name!(), |io, input| {
         let state = state::get_state(&io)?;
         require_running(&state)?;
         let predecessor_account_id = env.predecessor_account_id();
 
         require_owner_only(&state, &predecessor_account_id)?;
 
-        let args: PausePrecompilesCallArgs = io.read_input_borsh()?;
+        let args: PausePrecompilesCallArgs = parse_borsh_input(input)?;
         let flags = PrecompileFlags::from_bits_truncate(args.paused_mask);
         let mut pauser = EnginePrecompilesPauser::from_io(io);
         pauser.resume_precompiles(flags);
-        Ok(())
+        Ok(Tracked::empty())
     })
 }
 
 #[named]
-pub fn pause_precompiles<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |io| {
+pub fn pause_precompiles<I: IO + Copy>(io: I, env: &dyn Env) -> Result<(), ContractError> {
+    with_hashchain(io, env, function_name!(), |io, input| {
         require_running(&state::get_state(&io)?)?;
         let authorizer: EngineAuthorizer = engine::get_authorizer(&io);
 
@@ -233,11 +233,11 @@ pub fn pause_precompiles<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), Con
             return Err(b"ERR_UNAUTHORIZED".into());
         }
 
-        let args: PausePrecompilesCallArgs = io.read_input_borsh()?;
+        let args: PausePrecompilesCallArgs = parse_borsh_input(input)?;
         let flags = PrecompileFlags::from_bits_truncate(args.paused_mask);
         let mut pauser = EnginePrecompilesPauser::from_io(io);
         pauser.pause_precompiles(flags);
-        Ok(())
+        Ok(Tracked::empty())
     })
 }
 
@@ -249,8 +249,8 @@ pub fn paused_precompiles<I: IO + Copy>(mut io: I) -> Result<(), ContractError> 
 }
 
 #[named]
-pub fn pause_contract<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+pub fn pause_contract<I: IO + Copy>(io: I, env: &dyn Env) -> Result<(), ContractError> {
+    with_hashchain_without_input(io, env, function_name!(), |mut io| {
         let mut state = state::get_state(&io)?;
         require_owner_only(&state, &env.predecessor_account_id())?;
         require_running(&state)?;
@@ -261,8 +261,8 @@ pub fn pause_contract<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), Contra
 }
 
 #[named]
-pub fn resume_contract<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+pub fn resume_contract<I: IO + Copy>(io: I, env: &dyn Env) -> Result<(), ContractError> {
+    with_hashchain_without_input(io, env, function_name!(), |mut io| {
         let mut state = state::get_state(&io)?;
         require_owner_only(&state, &env.predecessor_account_id())?;
         require_paused(&state)?;
@@ -273,17 +273,16 @@ pub fn resume_contract<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), Contr
 }
 
 #[named]
-pub fn set_key_manager<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+pub fn set_key_manager<I: IO + Copy>(io: I, env: &dyn Env) -> Result<(), ContractError> {
+    with_hashchain(io, env, function_name!(), |mut io, input| {
         let mut state = state::get_state(&io)?;
 
         require_running(&state)?;
         require_owner_only(&state, &env.predecessor_account_id())?;
 
-        let key_manager =
-            serde_json::from_slice::<RelayerKeyManagerArgs>(&io.read_input().to_vec())
-                .map(|args| args.key_manager)
-                .map_err(|_| errors::ERR_JSON_DESERIALIZE)?;
+        let key_manager = serde_json::from_slice::<RelayerKeyManagerArgs>(input)
+            .map(|args| args.key_manager)
+            .map_err(|_| errors::ERR_JSON_DESERIALIZE)?;
 
         if state.key_manager == key_manager {
             return Err(errors::ERR_SAME_KEY_MANAGER.into());
@@ -292,13 +291,13 @@ pub fn set_key_manager<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), Contr
         state.key_manager = key_manager;
         state::set_state(&mut io, &state)?;
 
-        Ok(())
+        Ok(Tracked::empty())
     })
 }
 
-pub fn add_relayer_key<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn add_relayer_key<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<(), ContractError> {
     let state = state::get_state(&io)?;
@@ -345,17 +344,14 @@ pub fn add_relayer_key<I: IO + Copy, E: Env, H: PromiseHandler>(
 }
 
 #[named]
-pub fn store_relayer_key_callback<I: IO + Copy, E: Env>(
-    io: I,
-    env: &E,
-) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+pub fn store_relayer_key_callback<I: IO + Copy>(io: I, env: &dyn Env) -> Result<(), ContractError> {
+    with_hashchain(io, env, function_name!(), |mut io, input| {
         let state = state::get_state(&io)?;
 
         require_running(&state)?;
         env.assert_private_call()?;
 
-        let public_key = serde_json::from_slice::<RelayerKeyArgs>(&io.read_input().to_vec())
+        let public_key = serde_json::from_slice::<RelayerKeyArgs>(input)
             .map(|args| args.public_key)
             .map_err(|_| errors::ERR_JSON_DESERIALIZE)?;
 
@@ -363,24 +359,24 @@ pub fn store_relayer_key_callback<I: IO + Copy, E: Env>(
 
         engine::add_function_call_key(&mut io, &public_key);
 
-        Ok(())
+        Ok(Tracked::empty())
     })
 }
 
 #[named]
-pub fn remove_relayer_key<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn remove_relayer_key<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+    with_hashchain(io, env, function_name!(), |mut io, input| {
         let state = state::get_state(&io)?;
 
         require_running(&state)?;
         require_key_manager_only(&state, &env.predecessor_account_id())?;
 
-        let args: RelayerKeyArgs = serde_json::from_slice(&io.read_input().to_vec())
-            .map_err(|_| errors::ERR_JSON_DESERIALIZE)?;
+        let args: RelayerKeyArgs =
+            serde_json::from_slice(input).map_err(|_| errors::ERR_JSON_DESERIALIZE)?;
 
         engine::remove_function_call_key(&mut io, &args.public_key)?;
 
@@ -395,20 +391,20 @@ pub fn remove_relayer_key<I: IO + Copy, E: Env, H: PromiseHandler>(
         let promise_id = handler.promise_create_batch(&promise);
         handler.promise_return(promise_id);
 
-        Ok(())
+        Ok(Tracked::empty())
     })
 }
 
 #[named]
-pub fn register_relayer<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |io| {
+pub fn register_relayer<I: IO + Copy>(io: I, env: &dyn Env) -> Result<(), ContractError> {
+    with_hashchain(io, env, function_name!(), |io, input| {
         let state = state::get_state(&io)?;
         require_running(&state)?;
-        let relayer_address = io.read_input_arr20()?;
+        let relayer_address = parse_arr20_input(input)?;
 
         let current_account_id = env.current_account_id();
         let predecessor_account_id = env.predecessor_account_id();
-        let mut engine: Engine<_, E, AuroraModExp> = Engine::new_with_state(
+        let mut engine: Engine<_, AuroraModExp> = Engine::new_with_state(
             state,
             predecessor_address(&predecessor_account_id),
             current_account_id,
@@ -419,12 +415,12 @@ pub fn register_relayer<I: IO + Copy, E: Env>(io: I, env: &E) -> Result<(), Cont
             predecessor_account_id.as_bytes(),
             Address::from_array(relayer_address),
         );
-        Ok(())
+        Ok(Tracked::empty())
     })
 }
 
 #[named]
-pub fn start_hashchain<I: IO + Copy, E: Env>(mut io: I, env: &E) -> Result<(), ContractError> {
+pub fn start_hashchain<I: IO + Copy>(mut io: I, env: &dyn Env) -> Result<(), ContractError> {
     let mut state = state::get_state(&io)?;
     require_paused(&state)?;
     require_key_manager_only(&state, &env.predecessor_account_id())?;
@@ -481,9 +477,9 @@ pub fn get_latest_hashchain<I: IO>(io: &mut I) -> Result<(), ContractError> {
     Ok(())
 }
 
-pub fn attach_full_access_key<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn attach_full_access_key<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<(), ContractError> {
     let state = state::get_state(&io)?;
@@ -537,9 +533,9 @@ pub fn attach_full_access_key<I: IO + Copy, E: Env, H: PromiseHandler>(
 /// Returns an error if the engine state cannot be loaded, the engine is paused, the
 /// predecessor is not the owner, no deposit is attached, the input cannot be deserialized
 /// as [`AdminCallArgs`], the receiver is the engine account, or the action list is empty.
-pub fn admin_call<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn admin_call<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<(), ContractError> {
     let state = state::get_state(&io)?;

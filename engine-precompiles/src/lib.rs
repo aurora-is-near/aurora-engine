@@ -117,20 +117,18 @@ impl HardFork for Berlin {}
 
 impl HardFork for Osaka {}
 
-pub struct Precompiles<'a, I, E, H> {
-    pub all_precompiles: BTreeMap<Address, AllPrecompiles<'a, I, E, H>>,
+pub struct Precompiles<'a, I> {
+    pub all_precompiles: BTreeMap<Address, AllPrecompiles<'a, I>>,
     pub paused_precompiles: BTreeSet<Address>,
 }
 
-impl<I, E, H> Precompiles<'_, I, E, H> {
+impl<I> Precompiles<'_, I> {
     fn is_paused(&self, address: &Address) -> bool {
         self.paused_precompiles.contains(address)
     }
 }
 
-impl<I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> executor::stack::PrecompileSet
-    for Precompiles<'_, I, E, H>
-{
+impl<I: IO + Copy> executor::stack::PrecompileSet for Precompiles<'_, I> {
     fn execute(
         &self,
         handle: &mut impl PrecompileHandle,
@@ -195,19 +193,19 @@ fn post_process(
     })
 }
 
-pub struct PrecompileConstructorContext<'a, I, E, H, M> {
+pub struct PrecompileConstructorContext<'a, I, M> {
     pub current_account_id: AccountId,
     pub random_seed: H256,
     pub io: I,
-    pub env: &'a E,
-    pub promise_handler: H,
+    pub env: &'a dyn Env,
+    pub promise_handler: &'a dyn ReadOnlyPromiseHandler,
     pub mod_exp_algorithm: prelude::PhantomData<M>,
 }
 
-impl<'a, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> Precompiles<'a, I, E, H> {
+impl<'a, I: IO + Copy> Precompiles<'a, I> {
     #[allow(dead_code)]
     pub fn new_homestead<M: ModExpAlgorithm + 'static>(
-        ctx: PrecompileConstructorContext<'a, I, E, H, M>,
+        ctx: PrecompileConstructorContext<'a, I, M>,
     ) -> Self {
         let addresses = vec![
             ECRecover::ADDRESS,
@@ -233,7 +231,7 @@ impl<'a, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> Precompiles<'a, I, E, 
 
     #[allow(dead_code)]
     pub fn new_byzantium<M: ModExpAlgorithm + 'static>(
-        ctx: PrecompileConstructorContext<'a, I, E, H, M>,
+        ctx: PrecompileConstructorContext<'a, I, M>,
     ) -> Self {
         let addresses = vec![
             ECRecover::ADDRESS,
@@ -269,7 +267,7 @@ impl<'a, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> Precompiles<'a, I, E, 
     }
 
     pub fn new_istanbul<M: ModExpAlgorithm + 'static>(
-        ctx: PrecompileConstructorContext<'a, I, E, H, M>,
+        ctx: PrecompileConstructorContext<'a, I, M>,
     ) -> Self {
         let addresses = vec![
             ECRecover::ADDRESS,
@@ -307,7 +305,7 @@ impl<'a, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> Precompiles<'a, I, E, 
     }
 
     pub fn new_berlin<M: ModExpAlgorithm + 'static>(
-        ctx: PrecompileConstructorContext<'a, I, E, H, M>,
+        ctx: PrecompileConstructorContext<'a, I, M>,
     ) -> Self {
         let addresses = vec![
             ECRecover::ADDRESS,
@@ -345,7 +343,7 @@ impl<'a, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> Precompiles<'a, I, E, 
     }
 
     pub fn new_london<M: ModExpAlgorithm + 'static>(
-        ctx: PrecompileConstructorContext<'a, I, E, H, M>,
+        ctx: PrecompileConstructorContext<'a, I, M>,
     ) -> Self {
         // no precompile changes in London HF
         Self::new_berlin(ctx)
@@ -355,7 +353,7 @@ impl<'a, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> Precompiles<'a, I, E, 
     ///
     /// [EIP-2537](https://eips.ethereum.org/EIPS/eip-2537)
     pub fn new_prague<M: ModExpAlgorithm + 'static>(
-        ctx: PrecompileConstructorContext<'a, I, E, H, M>,
+        ctx: PrecompileConstructorContext<'a, I, M>,
     ) -> Self {
         let addresses = vec![
             ECRecover::ADDRESS,
@@ -407,7 +405,7 @@ impl<'a, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> Precompiles<'a, I, E, 
     }
 
     pub fn new_osaka<M: ModExpAlgorithm + 'static>(
-        ctx: PrecompileConstructorContext<'a, I, E, H, M>,
+        ctx: PrecompileConstructorContext<'a, I, M>,
     ) -> Self {
         let addresses = vec![
             ECRecover::ADDRESS,
@@ -461,8 +459,8 @@ impl<'a, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> Precompiles<'a, I, E, 
     }
 
     fn with_generic_precompiles<M: ModExpAlgorithm + 'static>(
-        mut generic_precompiles: BTreeMap<Address, AllPrecompiles<'a, I, E, H>>,
-        ctx: PrecompileConstructorContext<'a, I, E, H, M>,
+        mut generic_precompiles: BTreeMap<Address, AllPrecompiles<'a, I>>,
+        ctx: PrecompileConstructorContext<'a, I, M>,
     ) -> Self {
         let near_exit = ExitToNear::new(ctx.current_account_id.clone(), ctx.io);
         let ethereum_exit = ExitToEthereum::new(ctx.io);
@@ -500,13 +498,13 @@ impl<'a, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> Precompiles<'a, I, E, 
     }
 }
 
-pub enum AllPrecompiles<'a, I, E, H> {
+pub enum AllPrecompiles<'a, I> {
     ExitToNear(ExitToNear<I>),
     ExitToEthereum(ExitToEthereum<I>),
     CrossContractCall(CrossContractCall<I>),
-    PredecessorAccount(PredecessorAccount<'a, E>),
-    PrepaidGas(PrepaidGas<'a, E>),
-    PromiseResult(PromiseResult<H>),
+    PredecessorAccount(PredecessorAccount<'a>),
+    PrepaidGas(PrepaidGas<'a>),
+    PromiseResult(PromiseResult<'a>),
     Generic(Box<dyn Precompile>),
 }
 
@@ -575,8 +573,6 @@ mod tests {
             AllPrecompiles, Context, EvmPrecompileResult, ExitError, Precompile, PrecompileOutput,
             Precompiles,
         };
-        use aurora_engine_sdk::env::Fixed;
-        use aurora_engine_sdk::promise::Noop;
         use aurora_engine_test_doubles::io::StoragePointer;
         use aurora_engine_types::types::EthGas;
         use aurora_evm::executor::stack::{PrecompileFailure, PrecompileHandle, PrecompileSet};
@@ -678,10 +674,10 @@ mod tests {
         }
 
         let precompile_address = Address::default();
-        let precompile: AllPrecompiles<StoragePointer, Fixed, Noop> =
+        let precompile: AllPrecompiles<StoragePointer> =
             AllPrecompiles::Generic(Box::new(MockPrecompile));
 
-        let precompiles: Precompiles<StoragePointer, Fixed, Noop> = Precompiles {
+        let precompiles: Precompiles<StoragePointer> = Precompiles {
             all_precompiles: {
                 let mut map = prelude::BTreeMap::new();
                 map.insert(precompile_address, precompile);
