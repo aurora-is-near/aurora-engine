@@ -14,7 +14,9 @@ use aurora_engine_types::parameters::connector::{
     StorageWithdrawArgs, TransferCall, WithdrawCallArgs, WithdrawSerializeType,
 };
 use aurora_engine_types::parameters::engine::errors::ParseArgsError;
-use aurora_engine_types::parameters::engine::{DeployErc20TokenArgs, SubmitResult};
+use aurora_engine_types::parameters::engine::{
+    DeployErc20TokenArgs, SubmitResult, parse_json_args,
+};
 use aurora_engine_types::parameters::{
     PromiseAction, PromiseBatchAction, PromiseCreateArgs, PromiseOrValue, PromiseWithCallbackArgs,
 };
@@ -23,10 +25,10 @@ use aurora_engine_types::types::{Address, Balance, NearGas, PromiseResult, Yocto
 use function_name::named;
 
 use crate::contract_methods::{
-    ContractError, predecessor_address, require_owner_only, require_running,
+    ContractError, parse_borsh_input, predecessor_address, require_owner_only, require_running,
 };
 use crate::engine::Engine;
-use crate::hashchain::with_hashchain;
+use crate::hashchain::{Tracked, with_hashchain};
 use crate::prelude::{ToString, Vec, sdk, vec};
 use crate::{engine, errors, state};
 
@@ -48,10 +50,7 @@ const GAS_FOR_PROMISE_CREATION: NearGas = NearGas::new(2_000_000_000_000);
 /// by the [`exit_to_near_precompile_callback`].
 const MAX_TRANSFER_RESULT_LENGTH: usize = 256;
 
-pub fn withdraw<I: IO + Copy + PromiseHandler, E: Env>(
-    io: I,
-    env: &E,
-) -> Result<(), ContractError> {
+pub fn withdraw<I: IO + Copy + PromiseHandler>(io: I, env: &dyn Env) -> Result<(), ContractError> {
     require_running(&state::get_state(&io)?)?;
     env.assert_one_yocto()?;
 
@@ -67,17 +66,17 @@ pub fn withdraw<I: IO + Copy + PromiseHandler, E: Env>(
 }
 
 #[named]
-pub fn ft_on_transfer<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn ft_on_transfer<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<Option<SubmitResult>, ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+    with_hashchain(io, env, function_name!(), |io, input| {
         let state = state::get_state(&io)?;
         require_running(&state)?;
         let current_account_id = env.current_account_id();
         let predecessor_account_id = env.predecessor_account_id();
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             state,
             predecessor_address(&predecessor_account_id),
             current_account_id.clone(),
@@ -87,7 +86,7 @@ pub fn ft_on_transfer<I: IO + Copy, E: Env, H: PromiseHandler>(
 
         sdk::log!("Call ft_on_transfer");
 
-        let args: FtOnTransferArgs = read_json_args(&io)?;
+        let args: FtOnTransferArgs = parse_json_args(input)?;
         let result = if predecessor_account_id == get_connector_account_id(&io)? {
             engine.receive_base_tokens(&args)
         } else {
@@ -111,11 +110,13 @@ pub fn ft_on_transfer<I: IO + Copy, E: Env, H: PromiseHandler>(
         };
 
         let output = crate::prelude::format!("\"{amount_to_return}\"");
-        io.return_output(output.as_bytes());
 
         // In case of an error, we just return Ok(None) to avoid a panic in the contract. It's ok
-        // because in case of an error, we already returned the amount of tokens to the sender.
-        Ok(result.unwrap_or(None))
+        // because in case of an error, the output returns the amount of tokens to the sender.
+        Ok(Tracked::with_output(
+            result.unwrap_or(None),
+            output.into_bytes(),
+        ))
     })
 }
 
@@ -125,12 +126,12 @@ pub fn mt_on_transfer<I: IO + Copy, E: Env, H: PromiseHandler>(
     env: &E,
     handler: &mut H,
 ) -> Result<Option<SubmitResult>, ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+    with_hashchain(io, env, function_name!(), |io, input| {
         let state = state::get_state(&io)?;
         require_running(&state)?;
         let current_account_id = env.current_account_id();
         let predecessor_account_id = env.predecessor_account_id();
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             state,
             predecessor_address(&predecessor_account_id),
             current_account_id.clone(),
@@ -140,7 +141,7 @@ pub fn mt_on_transfer<I: IO + Copy, E: Env, H: PromiseHandler>(
 
         sdk::log!("Call mt_on_transfer");
 
-        let args: MtOnTransferArgs = read_json_args(&io)?;
+        let args: MtOnTransferArgs = parse_json_args(input)?;
         let (token_id, amount) = args.single_token().ok_or(errors::ERR_ARGS)?;
         let token = BridgedToken::Nep245(Nep245Token {
             account_id: predecessor_account_id,
@@ -157,34 +158,31 @@ pub fn mt_on_transfer<I: IO + Copy, E: Env, H: PromiseHandler>(
         )?;
 
         // The whole amount was used. There is one "0" since we operate with ONE token only.
-        io.return_output(br#"["0"]"#);
+        let output = br#"["0"]"#.to_vec();
 
-        Ok(result)
+        Ok(Tracked::with_output(result, output))
     })
 }
 
 #[named]
-pub fn deploy_erc20_token<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn deploy_erc20_token<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<PromiseOrValue<Address>, ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+    with_hashchain(io, env, function_name!(), |io, input| {
         require_running(&state::get_state(&io)?)?;
-        let bytes = io.read_input().to_vec();
         let args =
-            DeployErc20TokenArgs::deserialize(&bytes).map_err(|_| errors::ERR_BORSH_DESERIALIZE)?;
+            DeployErc20TokenArgs::deserialize(input).map_err(|_| errors::ERR_BORSH_DESERIALIZE)?;
 
         let (token, method, args) = match args {
             DeployErc20TokenArgs::Legacy(nep141) => {
                 let token = BridgedToken::Nep141(nep141.into());
                 let address = engine::deploy_erc20_token(token, None, io, env, handler)?;
+                let output =
+                    borsh::to_vec(address.as_bytes()).map_err(|_| errors::ERR_SERIALIZE)?;
 
-                io.return_output(
-                    &borsh::to_vec(address.as_bytes()).map_err(|_| errors::ERR_SERIALIZE)?,
-                );
-
-                return Ok(PromiseOrValue::Value(address));
+                return Ok(Tracked::with_output(PromiseOrValue::Value(address), output));
             }
             DeployErc20TokenArgs::WithMetadata(nep141) => (
                 BridgedToken::Nep141(nep141.into()),
@@ -225,17 +223,17 @@ pub fn deploy_erc20_token<I: IO + Copy, E: Env, H: PromiseHandler>(
 
         handler.promise_return(promise_id);
 
-        Ok(PromiseOrValue::Promise(promise_args))
+        Ok(Tracked::new(PromiseOrValue::Promise(promise_args)))
     })
 }
 
 #[named]
-pub fn deploy_erc20_token_callback<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn deploy_erc20_token_callback<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<Address, ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+    with_hashchain(io, env, function_name!(), |io, input| {
         require_running(&state::get_state(&io)?)?;
         env.assert_private_call()?;
 
@@ -244,8 +242,7 @@ pub fn deploy_erc20_token_callback<I: IO + Copy, E: Env, H: PromiseHandler>(
         }
 
         // Callbacks scheduled before NEP-245 support carry an untagged NEP-141 `AccountId`.
-        let token = BridgedToken::deserialize(&io.read_input().to_vec())
-            .map_err(|_| BorshDeserializeError)?;
+        let token = BridgedToken::deserialize(input).map_err(|_| BorshDeserializeError)?;
         let erc20_metadata = match (&token, handler.promise_result(0)) {
             (BridgedToken::Nep141(_), Some(PromiseResult::Successful(bytes))) => {
                 Some(serde_json::from_slice(&bytes).map_err(ParseArgsError::from)?)
@@ -273,19 +270,19 @@ pub fn deploy_erc20_token_callback<I: IO + Copy, E: Env, H: PromiseHandler>(
         };
 
         let address = engine::deploy_erc20_token(token, erc20_metadata, io, env, handler)?;
+        let output = borsh::to_vec(address.as_bytes()).map_err(|_| errors::ERR_SERIALIZE)?;
 
-        io.return_output(&borsh::to_vec(address.as_bytes()).map_err(|_| errors::ERR_SERIALIZE)?);
-        Ok(address)
+        Ok(Tracked::with_output(address, output))
     })
 }
 
 #[named]
-pub fn exit_to_near_precompile_callback<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn exit_to_near_precompile_callback<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<Option<SubmitResult>, ContractError> {
-    with_hashchain(io, env, function_name!(), |io| {
+    with_hashchain(io, env, function_name!(), |io, input| {
         let state = state::get_state(&io)?;
         require_running(&state)?;
         env.assert_private_call()?;
@@ -296,7 +293,7 @@ pub fn exit_to_near_precompile_callback<I: IO + Copy, E: Env, H: PromiseHandler>
             return Err(errors::ERR_PROMISE_COUNT.into());
         }
 
-        let args = ExitToNearPrecompileCallbackArgs::deserialize(&io.read_input().to_vec())
+        let args = ExitToNearPrecompileCallbackArgs::deserialize(input)
             .map_err(|_| BorshDeserializeError)?;
         let result = handler.promise_result(0);
 
@@ -317,7 +314,7 @@ pub fn exit_to_near_precompile_callback<I: IO + Copy, E: Env, H: PromiseHandler>
             let promise_id = handler.promise_create_batch(&promise);
             handler.promise_return(promise_id);
 
-            return Ok(None);
+            return Ok(Tracked::new(None));
         }
 
         // Refund arguments exist only if the precompile was built with `error_refund`.
@@ -334,7 +331,7 @@ pub fn exit_to_near_precompile_callback<I: IO + Copy, E: Env, H: PromiseHandler>
             None
         };
 
-        Ok(maybe_result)
+        Ok(Tracked::new(maybe_result))
     })
 }
 
@@ -392,9 +389,9 @@ pub fn resolve_exit_to_near_refund(
     }
 }
 
-pub fn ft_transfer<I: IO + Copy + PromiseHandler, E: Env>(
+pub fn ft_transfer<I: IO + Copy + PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
 ) -> Result<(), ContractError> {
     require_running(&state::get_state(&io)?)?;
     env.assert_one_yocto()?;
@@ -411,9 +408,9 @@ pub fn ft_transfer<I: IO + Copy + PromiseHandler, E: Env>(
     return_promise(io, env, "engine_ft_transfer", args, ONE_YOCTO)
 }
 
-pub fn ft_transfer_call<I: IO + Copy + PromiseHandler, E: Env>(
+pub fn ft_transfer_call<I: IO + Copy + PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
 ) -> Result<(), ContractError> {
     require_running(&state::get_state(&io)?)?;
     // Check is payable
@@ -432,9 +429,9 @@ pub fn ft_transfer_call<I: IO + Copy + PromiseHandler, E: Env>(
     return_promise(io, env, "engine_ft_transfer_call", args, ONE_YOCTO)
 }
 
-pub fn storage_deposit<I: IO + Copy + PromiseHandler, E: Env>(
+pub fn storage_deposit<I: IO + Copy + PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
 ) -> Result<(), ContractError> {
     require_running(&state::get_state(&io)?)?;
     let args = read_json_args(&io).and_then(|args: StorageDepositArgs| {
@@ -455,9 +452,9 @@ pub fn storage_deposit<I: IO + Copy + PromiseHandler, E: Env>(
     )
 }
 
-pub fn storage_unregister<I: IO + Copy + PromiseHandler, E: Env>(
+pub fn storage_unregister<I: IO + Copy + PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
 ) -> Result<(), ContractError> {
     require_running(&state::get_state(&io)?)?;
     env.assert_one_yocto()?;
@@ -470,9 +467,9 @@ pub fn storage_unregister<I: IO + Copy + PromiseHandler, E: Env>(
     return_promise(io, env, "engine_storage_unregister", args, ONE_YOCTO)
 }
 
-pub fn storage_withdraw<I: IO + PromiseHandler + Copy, E: Env>(
+pub fn storage_withdraw<I: IO + PromiseHandler + Copy>(
     io: I,
-    env: &E,
+    env: &dyn Env,
 ) -> Result<(), ContractError> {
     require_running(&state::get_state(&io)?)?;
     env.assert_one_yocto()?;
@@ -502,7 +499,7 @@ pub fn ft_balance_of<I: IO + Copy + PromiseHandler + Env>(io: I) -> Result<(), C
 }
 
 /// Returns the balance of the given address in the base tokens. The method returns the
-/// same value as the`get_balance` but in JSON.
+/// same value as the `get_balance` but in JSON.
 pub fn ft_balance_of_eth<I: IO + Copy>(mut io: I) -> Result<(), ContractError> {
     let address: Address = io.read_input_borsh()?;
     let balance = engine::get_balance(&io, &address);
@@ -513,12 +510,12 @@ pub fn ft_balance_of_eth<I: IO + Copy>(mut io: I) -> Result<(), ContractError> {
 }
 
 #[named]
-pub fn set_erc20_metadata<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn set_erc20_metadata<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<SubmitResult, ContractError> {
-    with_hashchain(io, env, function_name!(), |io| {
+    with_hashchain(io, env, function_name!(), |io, input| {
         let state = state::get_state(&io)?;
         require_running(&state)?;
         // TODO: Define special role for this transaction. Potentially via multisig?
@@ -527,10 +524,10 @@ pub fn set_erc20_metadata<I: IO + Copy, E: Env, H: PromiseHandler>(
             require_owner_only(&state, &env.predecessor_account_id())?;
         }
 
-        let args: SetErc20MetadataArgs = serde_json::from_slice(&io.read_input().to_vec())
-            .map_err(Into::<ParseArgsError>::into)?;
+        let args: SetErc20MetadataArgs =
+            serde_json::from_slice(input).map_err(Into::<ParseArgsError>::into)?;
         let current_account_id = env.current_account_id();
-        let mut engine: Engine<_, E, AuroraModExp> = Engine::new_with_state(
+        let mut engine: Engine<_, AuroraModExp> = Engine::new_with_state(
             state,
             predecessor_address(&current_account_id),
             current_account_id,
@@ -539,16 +536,16 @@ pub fn set_erc20_metadata<I: IO + Copy, E: Env, H: PromiseHandler>(
         );
         let result = engine.set_erc20_metadata(&args.erc20_identifier, args.metadata, handler)?;
 
-        Ok(result)
+        Ok(Tracked::new(result))
     })
 }
 
-pub fn get_erc20_metadata<I: IO + Copy, E: Env>(mut io: I, env: &E) -> Result<(), ContractError> {
+pub fn get_erc20_metadata<I: IO + Copy>(mut io: I, env: &dyn Env) -> Result<(), ContractError> {
     let erc20_identifier =
         serde_json::from_slice(&io.read_input().to_vec()).map_err(Into::<ParseArgsError>::into)?;
     let state = state::get_state(&io)?;
     let current_account_id = env.current_account_id();
-    let engine: Engine<_, E, AuroraModExp> = Engine::new_with_state(
+    let engine: Engine<_, AuroraModExp> = Engine::new_with_state(
         state,
         predecessor_address(&env.predecessor_account_id()),
         current_account_id,
@@ -562,11 +559,11 @@ pub fn get_erc20_metadata<I: IO + Copy, E: Env>(mut io: I, env: &E) -> Result<()
 }
 
 #[named]
-pub fn set_eth_connector_contract_account<I: IO + Copy, E: Env>(
+pub fn set_eth_connector_contract_account<I: IO + Copy>(
     io: I,
-    env: &E,
+    env: &dyn Env,
 ) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |io| {
+    with_hashchain(io, env, function_name!(), |io, input| {
         let state = state::get_state(&io)?;
         require_running(&state)?;
         let is_private = env.assert_private_call();
@@ -575,12 +572,12 @@ pub fn set_eth_connector_contract_account<I: IO + Copy, E: Env>(
             require_owner_only(&state, &env.predecessor_account_id())?;
         }
 
-        let args: SetEthConnectorContractAccountArgs = io.read_input_borsh()?;
+        let args: SetEthConnectorContractAccountArgs = parse_borsh_input(input)?;
 
         set_connector_account_id(io, &args.account);
         set_connector_withdraw_serialization_type(io, &args.withdraw_serialize_type);
 
-        Ok(())
+        Ok(Tracked::empty())
     })
 }
 
@@ -593,9 +590,9 @@ pub fn get_eth_connector_contract_account<I: IO + Copy>(mut io: I) -> Result<(),
     Ok(())
 }
 
-pub fn ft_metadata<I: IO + Copy + PromiseHandler, E: Env>(
+pub fn ft_metadata<I: IO + Copy + PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
 ) -> Result<(), ContractError> {
     return_promise(io, env, "ft_metadata", Vec::new(), ZERO_YOCTO)
 }
@@ -655,12 +652,12 @@ pub fn mirror_erc20_token<I: IO + Env + Copy, H: PromiseHandler>(
 }
 
 #[named]
-pub fn mirror_erc20_token_callback<I: IO + Copy, E: Env, H: PromiseHandler>(
+pub fn mirror_erc20_token_callback<I: IO + Copy, H: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut H,
 ) -> Result<(), ContractError> {
-    with_hashchain(io, env, function_name!(), |mut io| {
+    with_hashchain(io, env, function_name!(), |io, input| {
         let state = state::get_state(&io)?;
 
         require_running(&state)?;
@@ -670,8 +667,8 @@ pub fn mirror_erc20_token_callback<I: IO + Copy, E: Env, H: PromiseHandler>(
             return Err(errors::ERR_PROMISE_COUNT.into());
         }
 
-        let args = MirrorErc20TokenArgs::deserialize(&io.read_input().to_vec())
-            .map_err(|_| errors::ERR_BORSH_DESERIALIZE)?;
+        let args =
+            MirrorErc20TokenArgs::deserialize(input).map_err(|_| errors::ERR_BORSH_DESERIALIZE)?;
         let error = || match args.token {
             BridgedToken::Nep141(_) => errors::ERR_GETTING_ERC20_FROM_NEP141.into(),
             BridgedToken::Nep245(_) => errors::ERR_GETTING_ERC20_FROM_NEP245.into(),
@@ -692,10 +689,9 @@ pub fn mirror_erc20_token_callback<I: IO + Copy, E: Env, H: PromiseHandler>(
 
         let address =
             engine::mirror_erc20_token(args, erc20_address, erc20_metadata, io, env, handler)?;
+        let output = borsh::to_vec(address.as_bytes()).map_err(|_| errors::ERR_SERIALIZE)?;
 
-        io.return_output(&borsh::to_vec(address.as_bytes()).map_err(|_| errors::ERR_SERIALIZE)?);
-
-        Ok(())
+        Ok(Tracked::with_output((), output))
     })
 }
 
@@ -741,7 +737,7 @@ where
 }
 
 // TODO: Return `Result` with an error about lacking of gas instead.
-fn calculate_attached_gas<E: Env>(env: &E) -> NearGas {
+fn calculate_attached_gas(env: &dyn Env) -> NearGas {
     let required_gas = env.used_gas().saturating_add(GAS_FOR_PROMISE_CREATION);
 
     if required_gas >= env.prepaid_gas() {
@@ -751,9 +747,9 @@ fn calculate_attached_gas<E: Env>(env: &E) -> NearGas {
     }
 }
 
-fn return_promise<I: IO + PromiseHandler, E: Env>(
+fn return_promise<I: IO + PromiseHandler>(
     mut io: I,
-    env: &E,
+    env: &dyn Env,
     method: &str,
     args: Vec<u8>,
     deposit: Yocto,

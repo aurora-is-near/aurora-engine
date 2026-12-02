@@ -21,17 +21,17 @@ pub mod costs {
     pub const PROMISE_RESULT_BYTE_COST: EthGas = EthGas::new(2);
 }
 
-pub struct PromiseResult<H> {
-    handler: H,
+pub struct PromiseResult<'a> {
+    handler: &'a dyn ReadOnlyPromiseHandler,
 }
 
-impl<H> PromiseResult<H> {
-    pub const fn new(handler: H) -> Self {
+impl<'a> PromiseResult<'a> {
+    pub const fn new(handler: &'a dyn ReadOnlyPromiseHandler) -> Self {
         Self { handler }
     }
 }
 
-impl<H: ReadOnlyPromiseHandler> Precompile for PromiseResult<H> {
+impl Precompile for PromiseResult<'_> {
     fn required_gas(_input: &[u8]) -> Result<EthGas, ExitError> {
         // Only gives the cost we can know without reading any promise data.
         // This allows failing fast in the case the base cost cannot even be covered.

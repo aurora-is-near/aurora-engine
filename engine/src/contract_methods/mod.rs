@@ -6,7 +6,10 @@
 //! The reason to isolate these implementations is so that they can be shared between both
 //! the smart contract and the standalone.
 
-use aurora_engine_types::{Box, account_id::AccountId, fmt, types::Address};
+use aurora_engine_sdk::error::{BorshDeserializeError, IncorrectInputLength};
+use aurora_engine_types::{
+    Box, account_id::AccountId, borsh::BorshDeserialize, fmt, types::Address,
+};
 
 use crate::{errors, state};
 
@@ -60,6 +63,16 @@ impl AsRef<[u8]> for ErrorMessage {
     fn as_ref(&self) -> &[u8] {
         self.message.as_ref().as_ref()
     }
+}
+
+/// Deserializes Borsh call input with the error of `IO::read_input_borsh`.
+fn parse_borsh_input<T: BorshDeserialize>(input: &[u8]) -> Result<T, BorshDeserializeError> {
+    T::try_from_slice(input).map_err(|_| BorshDeserializeError)
+}
+
+/// Reads a 20-byte call input with the error of `IO::read_input_arr20`.
+fn parse_arr20_input(input: &[u8]) -> Result<[u8; 20], IncorrectInputLength> {
+    input.try_into().map_err(|_| IncorrectInputLength)
 }
 
 pub fn require_running(state: &state::EngineState) -> Result<(), ContractError> {

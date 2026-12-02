@@ -37,7 +37,7 @@ fn deploy_tokens(mut io: StoragePointer<'_>, env: &Fixed) -> [Address; 2] {
 }
 
 fn balance_of(io: StoragePointer<'_>, env: &Fixed, token: Address, recipient: Address) -> U256 {
-    let engine: Engine<_, _> =
+    let engine: Engine<_> =
         Engine::new(Address::zero(), env.current_account_id(), io, env).unwrap();
     let mut input = sdk::keccak(b"balanceOf(address)").as_bytes()[..4].to_vec();
     input.extend(ethabi::encode(&[ethabi::Token::Address(
@@ -450,7 +450,7 @@ fn run_deploy_erc20_token_callback(
 }
 
 fn read_erc20_metadata(io: StoragePointer<'_>, env: &Fixed, address: Address) -> Erc20Metadata {
-    let engine: Engine<_, _> =
+    let engine: Engine<_> =
         Engine::new(Address::zero(), env.current_account_id(), io, env).unwrap();
     engine
         .get_erc20_metadata(&Erc20Identifier::Erc20 { address })

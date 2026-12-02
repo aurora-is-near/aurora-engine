@@ -12,7 +12,7 @@ use aurora_engine_types::parameters::connector::{
     BridgedToken, FtTransferMessageData, Nep245Token,
 };
 use aurora_engine_types::{
-    PhantomData, ToBytes,
+    BTreeSet, PhantomData, ToBytes,
     parameters::{
         connector::{Erc20Identifier, Erc20Metadata, FtOnTransferArgs, MirrorErc20TokenArgs},
         engine::FunctionCallArgsV2,
@@ -383,13 +383,13 @@ impl AsRef<[u8]> for ReadMetadataError {
     }
 }
 
-pub struct StackExecutorParams<'a, I, E, H> {
-    precompiles: Precompiles<'a, I, E, H>,
+pub struct StackExecutorParams<'a, I> {
+    precompiles: Precompiles<'a, I>,
     gas_limit: u64,
 }
 
-impl<'env, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> StackExecutorParams<'env, I, E, H> {
-    const fn new(gas_limit: u64, precompiles: Precompiles<'env, I, E, H>) -> Self {
+impl<'env, I: IO + Copy> StackExecutorParams<'env, I> {
+    const fn new(gas_limit: u64, precompiles: Precompiles<'env, I>) -> Self {
         Self {
             precompiles,
             gas_limit,
@@ -397,14 +397,14 @@ impl<'env, I: IO + Copy, E: Env, H: ReadOnlyPromiseHandler> StackExecutorParams<
     }
 
     #[allow(clippy::type_complexity)]
-    fn make_executor<'a, M: ModExpAlgorithm>(
+    fn make_executor<'a, 'e, M: ModExpAlgorithm>(
         &'a self,
-        engine: &'a Engine<'env, I, E, M>,
+        engine: &'a Engine<'e, I, M>,
     ) -> executor::stack::StackExecutor<
         'static,
         'a,
-        executor::stack::MemoryStackState<'a, 'static, Engine<'env, I, E, M>>,
-        Precompiles<'env, I, E, H>,
+        executor::stack::MemoryStackState<'a, 'static, Engine<'e, I, M>>,
+        Precompiles<'env, I>,
     > {
         let metadata = executor::stack::StackSubstateMetadata::new(self.gas_limit, CONFIG);
         let state = executor::stack::MemoryStackState::new(metadata, engine);
@@ -419,13 +419,13 @@ pub struct GasPaymentResult {
     pub priority_fee_per_gas: U256,
 }
 
-pub struct Engine<'env, I: IO, E: Env, M = AuroraModExp> {
+pub struct Engine<'env, I: IO, M = AuroraModExp> {
     state: EngineState,
     origin: Address,
     gas_price: U256,
     current_account_id: AccountId,
     io: I,
-    env: &'env E,
+    env: &'env dyn Env,
     generation_cache: RefCell<BTreeMap<Address, u32>>,
     account_info_cache: RefCell<FullCache<Address, Basic>>,
     contract_code_cache: RefCell<FullCache<Address, Vec<u8>>>,
@@ -435,12 +435,12 @@ pub struct Engine<'env, I: IO, E: Env, M = AuroraModExp> {
 
 const CONFIG: &Config = &Config::osaka();
 
-impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
+impl<'env, I: IO + Copy, M: ModExpAlgorithm> Engine<'env, I, M> {
     pub fn new(
         origin: Address,
         current_account_id: AccountId,
         io: I,
-        env: &'env E,
+        env: &'env dyn Env,
     ) -> Result<Self, state::EngineStateError> {
         state::get_state(&io)
             .map(|state| Self::new_with_state(state, origin, current_account_id, io, env))
@@ -451,7 +451,7 @@ impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
         origin: Address,
         current_account_id: AccountId,
         io: I,
-        env: &'env E,
+        env: &'env dyn Env,
     ) -> Self {
         Self {
             state,
@@ -673,7 +673,8 @@ impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
         handler: &mut P,
     ) -> EngineResult<SubmitResult> {
         let pause_flags = EnginePrecompilesPauser::from_io(self.io).paused();
-        let precompiles = self.create_precompiles(pause_flags, handler);
+        let read_only_handler = handler.read_only();
+        let precompiles = self.create_precompiles(pause_flags, &read_only_handler);
 
         let executor_params = StackExecutorParams::new(gas_limit, precompiles);
         let mut executor = executor_params.make_executor(self);
@@ -769,7 +770,8 @@ impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
         handler: &mut P,
     ) -> EngineResult<SubmitResult> {
         let pause_flags = EnginePrecompilesPauser::from_io(self.io).paused();
-        let precompiles = self.create_precompiles(pause_flags, handler);
+        let read_only_handler = handler.read_only();
+        let precompiles = self.create_precompiles(pause_flags, &read_only_handler);
 
         let executor_params = StackExecutorParams::new(gas_limit, precompiles);
         let mut executor = executor_params.make_executor(self);
@@ -820,7 +822,7 @@ impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
         contract: &Address,
         value: Wei,
         input: Vec<u8>,
-        executor_params: &StackExecutorParams<I, E, aurora_engine_sdk::promise::Noop>,
+        executor_params: &StackExecutorParams<I>,
     ) -> Result<TransactionStatus, EngineErrorKind> {
         let mut executor = executor_params.make_executor(self);
         let (status, result) = executor.transact_call(
@@ -1047,40 +1049,40 @@ impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
         )
     }
 
-    fn create_precompiles<P: PromiseHandler>(
+    fn create_precompiles<'a>(
         &self,
         pause_flags: PrecompileFlags,
-        handler: &P,
-    ) -> Precompiles<'env, I, E, P::ReadOnly> {
-        let current_account_id = self.current_account_id.clone();
-        let random_seed = self.env.random_seed();
-        let io = self.io;
-        let env = self.env;
-        let ro_promise_handler = handler.read_only();
-
+        handler: &'a dyn ReadOnlyPromiseHandler,
+    ) -> Precompiles<'a, I>
+    where
+        'env: 'a,
+    {
         let precompiles = Precompiles::new_osaka(PrecompileConstructorContext {
-            current_account_id,
-            random_seed,
-            io,
-            env,
-            promise_handler: ro_promise_handler,
+            current_account_id: self.current_account_id.clone(),
+            random_seed: self.env.random_seed(),
+            io: self.io,
+            env: self.env,
+            promise_handler: handler,
             mod_exp_algorithm: self.modexp_algorithm,
         });
 
         Self::apply_pause_flags_to_precompiles(precompiles, pause_flags)
     }
 
-    fn apply_pause_flags_to_precompiles<H: ReadOnlyPromiseHandler>(
-        precompiles: Precompiles<'env, I, E, H>,
+    fn apply_pause_flags_to_precompiles(
+        precompiles: Precompiles<'_, I>,
         pause_flags: PrecompileFlags,
-    ) -> Precompiles<'env, I, E, H> {
+    ) -> Precompiles<'_, I> {
+        let mut paused_precompiles = BTreeSet::new();
+        // Insert individually to keep the bulk sort out of the contract WASM.
+        for address in precompiles.all_precompiles.keys() {
+            if pause_flags.is_paused_by_address(address) {
+                paused_precompiles.insert(*address);
+            }
+        }
+
         Precompiles {
-            paused_precompiles: precompiles
-                .all_precompiles
-                .keys()
-                .filter(|address| pause_flags.is_paused_by_address(address))
-                .copied()
-                .collect(),
+            paused_precompiles,
             all_precompiles: precompiles.all_precompiles,
         }
     }
@@ -1132,16 +1134,16 @@ impl<'env, I: IO + Copy, E: Env, M: ModExpAlgorithm> Engine<'env, I, E, M> {
     }
 }
 
-pub fn submit<I: IO + Copy, E: Env, P: PromiseHandler>(
+pub fn submit<I: IO + Copy, P: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     args: &SubmitArgs,
     state: EngineState,
     current_account_id: AccountId,
     relayer_address: Address,
     handler: &mut P,
 ) -> EngineResult<SubmitResult> {
-    submit_with_alt_modexp::<_, _, _, AuroraModExp>(
+    submit_with_alt_modexp::<_, _, AuroraModExp>(
         io,
         env,
         args,
@@ -1153,14 +1155,9 @@ pub fn submit<I: IO + Copy, E: Env, P: PromiseHandler>(
 }
 
 #[allow(clippy::too_many_lines)]
-pub fn submit_with_alt_modexp<
-    I: IO + Copy,
-    E: Env,
-    P: PromiseHandler,
-    M: ModExpAlgorithm + 'static,
->(
+pub fn submit_with_alt_modexp<I: IO + Copy, P: PromiseHandler, M: ModExpAlgorithm + 'static>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     args: &SubmitArgs,
     state: EngineState,
     current_account_id: AccountId,
@@ -1207,7 +1204,7 @@ pub fn submit_with_alt_modexp<
 
     sdk::log!("signer_address {:?}", sender);
 
-    let mut engine: Engine<_, _, M> =
+    let mut engine: Engine<_, M> =
         Engine::new_with_state(state, sender, current_account_id, io, env);
     let sender_basic = engine.basic(sender.raw());
 
@@ -1332,9 +1329,9 @@ pub fn setup_refund_on_error_input(amount: U256, refund_address: Address) -> Vec
     [selector, mint_args.as_slice()].concat()
 }
 
-pub fn refund_on_error<I: IO + Copy, E: Env, P: PromiseHandler>(
+pub fn refund_on_error<I: IO + Copy, P: PromiseHandler>(
     io: I,
-    env: &E,
+    env: &dyn Env,
     state: EngineState,
     args: &RefundCallArgs,
     handler: &mut P,
@@ -1343,7 +1340,7 @@ pub fn refund_on_error<I: IO + Copy, E: Env, P: PromiseHandler>(
     if let Some(erc20_address) = args.erc20_address {
         // ERC-20 exit; re-mint burned tokens
         let erc20_admin_address = current_address(&current_account_id);
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(state, erc20_admin_address, current_account_id, io, env);
 
         let refund_address = args.recipient_address;
@@ -1363,7 +1360,7 @@ pub fn refund_on_error<I: IO + Copy, E: Env, P: PromiseHandler>(
     } else {
         // ETH exit; transfer ETH back from precompile address
         let exit_address = exit_to_near::ADDRESS;
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(state, exit_address, current_account_id, io, env);
         let refund_address = args.recipient_address;
         let amount = Wei::new(U256::from_big_endian(&args.amount));
@@ -1482,17 +1479,17 @@ pub fn setup_deploy_erc20_input(
 
 /// Used to bridge NEP-141 and NEP-245 tokens from NEAR to Aurora. On Aurora the bridged token
 /// becomes an ERC-20.
-pub fn deploy_erc20_token<I: IO + Copy, E: Env, P: PromiseHandler>(
+pub fn deploy_erc20_token<I: IO + Copy, P: PromiseHandler>(
     token: BridgedToken,
     metadata: Option<Erc20Metadata>,
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut P,
 ) -> Result<Address, DeployErc20Error> {
     let origin = near_account_to_evm_address(&env.predecessor_account_id());
     let current_account_id = env.current_account_id();
     let input = setup_deploy_erc20_input(&current_account_id, metadata);
-    let mut engine: Engine<_, _> =
+    let mut engine: Engine<_> =
         Engine::new(origin, current_account_id, io, env).map_err(DeployErc20Error::State)?;
 
     let address = match engine.deploy_code_with_input(input, None, handler) {
@@ -1514,18 +1511,18 @@ pub fn deploy_erc20_token<I: IO + Copy, E: Env, P: PromiseHandler>(
 }
 
 /// Used to mirror deployed ERC-20 contract on main contract to silo.
-pub fn mirror_erc20_token<I: IO + Copy, E: Env, P: PromiseHandler>(
+pub fn mirror_erc20_token<I: IO + Copy, P: PromiseHandler>(
     args: MirrorErc20TokenArgs,
     erc20_address: Address,
     erc20_metadata: Erc20Metadata,
     io: I,
-    env: &E,
+    env: &dyn Env,
     handler: &mut P,
 ) -> Result<Address, DeployErc20Error> {
     let origin = near_account_to_evm_address(&env.predecessor_account_id());
     let current_account_id = env.current_account_id();
     let input = setup_deploy_erc20_input(&current_account_id, Some(erc20_metadata));
-    let mut engine: Engine<_, _> =
+    let mut engine: Engine<_> =
         Engine::new(origin, current_account_id, io, env).map_err(DeployErc20Error::State)?;
 
     let address = match engine.deploy_code_with_input(input, Some(erc20_address), handler) {
@@ -1956,9 +1953,9 @@ fn schedule_promise_callback<P: PromiseHandler>(
     handler.promise_attach_callback(base_id, promise)
 }
 
-fn assert_access<I: IO + Copy, E: Env>(
+fn assert_access<I: IO + Copy>(
     io: &I,
-    env: &E,
+    env: &dyn Env,
     transaction: &NormalizedEthTransaction,
 ) -> Result<(), EngineError> {
     let allowed = if transaction.to.is_some() {
@@ -1977,7 +1974,7 @@ fn assert_access<I: IO + Copy, E: Env>(
     Ok(())
 }
 
-impl<I: IO + Copy, E: Env, M: ModExpAlgorithm> Backend for Engine<'_, I, E, M> {
+impl<I: IO + Copy, M: ModExpAlgorithm> Backend for Engine<'_, I, M> {
     /// Returns the "effective" gas price (as defined by EIP-1559)
     fn gas_price(&self) -> U256 {
         self.gas_price
@@ -2166,7 +2163,7 @@ impl<I: IO + Copy, E: Env, M: ModExpAlgorithm> Backend for Engine<'_, I, E, M> {
     }
 }
 
-impl<J: IO + Copy, E: Env, M: ModExpAlgorithm> ApplyBackend for Engine<'_, J, E, M> {
+impl<J: IO + Copy, M: ModExpAlgorithm> ApplyBackend for Engine<'_, J, M> {
     fn apply<A, I, L>(&mut self, values: A, _logs: L, delete_empty: bool)
     where
         A: IntoIterator<Item = Apply<I>>,
@@ -2379,7 +2376,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &origin, Wei::new_u64(22000)).unwrap();
-        let engine: Engine<_, _> =
+        let engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let contract = make_address(1, 1);
@@ -2404,7 +2401,7 @@ mod tests {
         let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
         let io = StoragePointer(&storage);
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let input = vec![];
@@ -2431,7 +2428,7 @@ mod tests {
         let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
         let io = StoragePointer(&storage);
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let input = vec![];
@@ -2458,7 +2455,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &origin, Wei::new_u64(22000)).unwrap();
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let input = Vec::<u8>::new();
@@ -2488,7 +2485,7 @@ mod tests {
         let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
         let io = StoragePointer(&storage);
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let input = Vec::<u8>::new();
@@ -2518,7 +2515,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &origin, Wei::new_u64(22000)).unwrap();
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let gas_limit = u64::MAX;
@@ -2546,7 +2543,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &origin, Wei::new_u64(22000)).unwrap();
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let input = Vec::<u8>::new();
@@ -2572,7 +2569,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &origin, Wei::new_u64(22000)).unwrap();
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let account_id = AccountId::new("relayer").unwrap();
@@ -2644,7 +2641,7 @@ mod tests {
         let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
         let io = StoragePointer(&storage);
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             EngineState::default(),
             Address::zero(),
             env.current_account_id(),
@@ -2693,7 +2690,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         set_balance(&mut io, &origin, &Wei::new_u64(22000));
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             EngineState::default(),
             origin,
             current_account_id.clone(),
@@ -2762,8 +2759,7 @@ mod tests {
         let state = EngineState::default();
         state::set_state(&mut io, &state).unwrap();
 
-        let engine: Engine<_, _> =
-            Engine::new_with_state(state, origin, current_account_id, io, &env);
+        let engine: Engine<_> = Engine::new_with_state(state, origin, current_account_id, io, &env);
         let token = AccountId::new("testcoin")
             .map(Into::into)
             .map(BridgedToken::Nep141)
@@ -2787,7 +2783,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &origin, Wei::new_u64(22000)).unwrap();
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let transaction = NormalizedEthTransaction {
@@ -2824,7 +2820,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &origin, Wei::new_u64(2_000_000)).unwrap();
-        let mut engine: Engine<_, _> =
+        let mut engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let transaction = NormalizedEthTransaction {
@@ -2939,7 +2935,7 @@ mod tests {
         let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
-        let engine: Engine<_, _> =
+        let engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let expected_value = H256::from_low_u64_le(64);
@@ -2958,7 +2954,7 @@ mod tests {
         let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             EngineState::default(),
             address,
             AccountId::default(),
@@ -3012,7 +3008,7 @@ mod tests {
             &H256::repeat_byte(1),
             1,
         );
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             EngineState::default(),
             empty,
             AccountId::default(),
@@ -3035,7 +3031,7 @@ mod tests {
         let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
-        let engine: Engine<_, _> =
+        let engine: Engine<_> =
             Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
 
         let expected_value = H256::from_low_u64_le(64);
@@ -3077,7 +3073,7 @@ mod tests {
         let mut io = StoragePointer(&storage);
         let expected_state = EngineState::default();
         state::set_state(&mut io, &expected_state).unwrap();
-        let engine: Engine<_, _> = Engine::new(origin, current_account_id, io, &env).unwrap();
+        let engine: Engine<_> = Engine::new(origin, current_account_id, io, &env).unwrap();
         let actual_state = engine.state;
 
         assert_eq!(expected_state, actual_state);
@@ -3134,7 +3130,7 @@ mod tests {
         let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
         let io = StoragePointer(&storage);
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             EngineState::default(),
             origin,
             AccountId::default(),
@@ -3159,7 +3155,7 @@ mod tests {
         let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
         let io = StoragePointer(&storage);
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             EngineState::default(),
             origin,
             AccountId::default(),
@@ -3195,7 +3191,7 @@ mod tests {
         let env = Fixed::default();
         let storage = RefCell::new(Storage::default());
         let io = StoragePointer(&storage);
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             EngineState::default(),
             origin,
             AccountId::default(),
@@ -3231,7 +3227,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &origin, Wei::new_u64(1000)).unwrap();
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             EngineState::default(),
             origin,
             AccountId::default(),
@@ -3266,7 +3262,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &origin, Wei::new_u64(1000)).unwrap();
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             EngineState::default(),
             origin,
             AccountId::default(),
@@ -3313,7 +3309,7 @@ mod tests {
         let storage = RefCell::new(Storage::default());
         let mut io = StoragePointer(&storage);
         add_balance(&mut io, &recipient, Wei::new_u64(1000)).unwrap();
-        let mut engine: Engine<_, _> = Engine::new_with_state(
+        let mut engine: Engine<_> = Engine::new_with_state(
             EngineState::default(),
             origin,
             AccountId::default(),

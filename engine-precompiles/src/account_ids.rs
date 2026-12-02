@@ -15,8 +15,8 @@ mod costs {
     pub(super) const CURRENT_ACCOUNT_GAS: EthGas = EthGas::new(0);
 }
 
-pub struct PredecessorAccount<'a, E> {
-    env: &'a E,
+pub struct PredecessorAccount<'a> {
+    env: &'a dyn Env,
 }
 
 pub mod predecessor_account {
@@ -29,13 +29,13 @@ pub mod predecessor_account {
     pub const ADDRESS: Address = make_address(0x723ffbab, 0xa940e75e7bf5f6d61dcbf8d9a4de0fd7);
 }
 
-impl<'a, E> PredecessorAccount<'a, E> {
-    pub const fn new(env: &'a E) -> Self {
+impl<'a> PredecessorAccount<'a> {
+    pub const fn new(env: &'a dyn Env) -> Self {
         Self { env }
     }
 }
 
-impl<E: Env> Precompile for PredecessorAccount<'_, E> {
+impl Precompile for PredecessorAccount<'_> {
     fn required_gas(_input: &[u8]) -> Result<EthGas, ExitError> {
         Ok(costs::PREDECESSOR_ACCOUNT_GAS)
     }

@@ -94,7 +94,7 @@ The contracts under [`etc/xcc-router`](etc/xcc-router/) and [`etc/tests`](etc/te
 
 ## Runtime abstraction boundary
 
-Production logic does not call NEAR host functions directly. Most code is generic over three traits from `engine-sdk`:
+Production logic does not call NEAR host functions directly. Production code uses three traits from `engine-sdk`:
 
 - `IO` reads method input, writes method output, and accesses key/value storage. Its `StorageIntermediate` type permits register-backed values to be copied lazily rather than eagerly allocated in WASM.
 - `Env` supplies signer, predecessor, current account, block metadata, attached deposit, randomness, and gas information.
@@ -103,6 +103,8 @@ Production logic does not call NEAR host functions directly. Most code is generi
 [`engine-sdk/src/near_runtime.rs`](engine-sdk/src/near_runtime.rs) implements all three traits for the NEAR host ABI. Tests use fixed environments and in-memory IO. Standalone replay uses an `IO` implementation backed by a historical RocksDB view and an explicit `Env` value.
 
 This boundary is what allows the functions in [`engine/src/contract_methods`](engine/src/contract_methods/) to be shared between the deployed contract and native execution.
+
+Transactions and views share one WASM executor specialization with `Runtime` IO. Engine and contract methods take a separate environment as `&dyn Env`. Connector methods that use their IO as the environment keep the `Env` bound on IO. Precompiles borrow `&dyn ReadOnlyPromiseHandler`. The view methods use `ViewEnv` and supply `Noop` to the promise-result precompile.
 
 ## On-chain call flow
 
@@ -195,7 +197,7 @@ The engine logs the validated receiver and actions as compact JSON, then schedul
 
 ### Hashchain
 
-Hashchain recording is optional and begins only after the administrative `start_hashchain` flow. `CachedIO` observes a call's input and output without changing the runtime implementation. The engine combines those values with method name and log bloom, accumulates transactions within the NEAR block height, and persists the current hashchain under its own storage namespace.
+Hashchain recording is optional and begins only after the administrative `start_hashchain` flow. The wrappers read the raw input, pass it to each tracked method, and return the output the method gives back to NEAR, so they record exactly the bytes that enter and leave the call. `pause_contract` and `resume_contract` take no input and record an empty one. The engine combines those values with method name and log bloom, accumulates transactions within the NEAR block height, and persists the current hashchain under its own storage namespace.
 
 ## Test architecture
 

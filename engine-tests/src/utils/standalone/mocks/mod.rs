@@ -74,7 +74,7 @@ pub fn mint_evm_account<I: IO + Copy, E: Env>(
 ) {
     use aurora_evm::backend::ApplyBackend;
 
-    let mut engine: Engine<_, _> = Engine::new(address, env.current_account_id(), io, env).unwrap();
+    let mut engine: Engine<_> = Engine::new(address, env.current_account_id(), io, env).unwrap();
     let state_change = aurora_evm::backend::Apply::Modify {
         address: address.raw(),
         basic: aurora_evm::backend::Basic {
