@@ -4,13 +4,6 @@ use blst::{
     blst_bendian_from_fp, blst_fp, blst_fp_from_bendian, blst_scalar, blst_scalar_from_bendian,
 };
 
-/// Big-endian non-Montgomery form.
-const MODULUS_REPR: [u8; 48] = [
-    0x1a, 0x01, 0x11, 0xea, 0x39, 0x7f, 0xe6, 0x9a, 0x4b, 0x1b, 0xa7, 0xb6, 0x43, 0x4b, 0xac, 0xd7,
-    0x64, 0x77, 0x4b, 0x84, 0xf3, 0x85, 0x12, 0xbf, 0x67, 0x30, 0xd2, 0xa0, 0xf6, 0xb0, 0xf6, 0x24,
-    0x1e, 0xab, 0xff, 0xfe, 0xb1, 0x53, 0xff, 0xff, 0xb9, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xaa, 0xab,
-];
-
 /// BLS Encodes a single finite field element into byte slice with padding.
 ///
 /// ## SAFETY
@@ -24,32 +17,15 @@ pub fn fp_to_bytes(out: &mut [u8], input: *const blst_fp) {
     unsafe { blst_bendian_from_fp(rest.as_mut_ptr(), input) };
 }
 
-/// Checks if the input is a valid big-endian representation of a field element.
-pub fn is_valid_be(input: &[u8; 48]) -> bool {
-    for (i, modul) in input.iter().zip(MODULUS_REPR.iter()) {
-        match i.cmp(modul) {
-            core::cmp::Ordering::Greater => return false,
-            core::cmp::Ordering::Less => return true,
-            core::cmp::Ordering::Equal => {}
-        }
-    }
-    // false if matching the modulus
-    false
-}
-
-/// Checks whether the input represents a canonical field element, returning the field
-/// element if successful.
-pub fn fp_from_bendian(input: &[u8; 48]) -> Result<blst_fp, Bls12381Error> {
-    if !is_valid_be(input) {
-        return Err(Bls12381Error::InvalidFpValue);
-    }
+/// Converts a big-endian field element into a `blst_fp`.
+///
+/// The input has to be a canonical field element: `remove_padding` checks it and returns the
+/// bytes this function takes.
+pub fn fp_from_bendian(input: &[u8; 48]) -> blst_fp {
     let mut fp = blst_fp::default();
     // SAFETY: input has a fixed length, and fp is a blst value.
-    unsafe {
-        // This performs the check for canonical field elements
-        blst_fp_from_bendian(&raw mut fp, input.as_ptr());
-    }
-    Ok(fp)
+    unsafe { blst_fp_from_bendian(&raw mut fp, input.as_ptr()) };
+    fp
 }
 
 /// Extracts a scalar from a 32 byte slice representation, decoding the input as a big endian

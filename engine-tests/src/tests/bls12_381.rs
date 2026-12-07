@@ -23,12 +23,14 @@ use aurora_engine_precompiles::Precompile;
 use aurora_engine_precompiles::bls12_381;
 use aurora_engine_transactions::eip_2930;
 use aurora_engine_transactions::eip_2930::{AccessTuple, Transaction2930};
+use aurora_engine_transactions::legacy::TransactionLegacy;
 use aurora_engine_types::borsh::BorshDeserialize;
-use aurora_engine_types::parameters::engine::SubmitResult;
+use aurora_engine_types::parameters::engine::{SubmitResult, TransactionStatus};
 use aurora_evm::backend::MemoryAccount;
 use libsecp256k1::SecretKey;
 use near_primitives_core::types::Gas;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::{fs, iter};
 
 use crate::prelude::{Address, H160, H256, U256, Wei};
@@ -223,20 +225,15 @@ fn run_bls12_381_standalone(precompile: &impl Precompile, address: Address, data
 fn check_wasm_submit(address: Address, input: Vec<u8>, expected_output: &[u8]) {
     let (mut runner, mut signer, _) = initialize_transfer();
     runner.context.prepaid_gas = Gas::MAX;
-    if expected_output.is_empty() {
-        runner.standalone_runner = None;
-    }
 
     let wasm_result = runner
-        .submit_with_signer_profiled(&mut signer, |nonce| {
-            aurora_engine_transactions::legacy::TransactionLegacy {
-                nonce,
-                gas_price: U256::zero(),
-                gas_limit: u64::MAX.into(),
-                to: Some(address),
-                value: Wei::zero(),
-                data: input,
-            }
+        .submit_with_signer_profiled(&mut signer, |nonce| TransactionLegacy {
+            nonce,
+            gas_price: U256::zero(),
+            gas_limit: u64::MAX.into(),
+            to: Some(address),
+            value: Wei::zero(),
+            data: input,
         })
         .unwrap();
 
@@ -585,4 +582,257 @@ fn test_bls12_381_vector_fail_pairing_check() {
         &bls12_381::BlsPairingCheck,
         bls12_381::BlsPairingCheck::ADDRESS,
     );
+}
+
+/// Generator of G1.
+const G1: &str = "\
+    0000000000000000000000000000000017f1d3a73197d7942695638c4fa9ac0fc3688c4f9774b905a14e3a3f171bac586c55e83ff97a1aeffb3af00adb22c6bb\
+    0000000000000000000000000000000008b3f481e3aaa0f1a09e30ed741d8ae4fcf5e095d5d00af600db18cb2c04b3edd03cc744a2888ae40caa232946c5e7e1";
+/// Generator of G2.
+const G2: &str = "\
+    00000000000000000000000000000000024aa2b2f08f0a91260805272dc51051c6e47ad4fa403b02b4510b647ae3d1770bac0326a805bbefd48056c8c121bdb8\
+    0000000000000000000000000000000013e02b6052719f607dacd3a088274f65596bd0d09920b61ab5da61bbdc7f5049334cf11213945d57e5ac7d055d042b7e\
+    000000000000000000000000000000000ce5d527727d6e118cc9cdc6da2e351aadfd9baa8cbdd3a76d429a695160d12c923ac9cc3baca289e193548608b82801\
+    000000000000000000000000000000000606c4a02ea734cc32acd2b02bc28b99cb3e287e85a763af267492ab572e99ab3f370d275cec1da1aaa9075ff05f79be";
+/// The generator of G1 moved to the isomorphic curve `y^2 = x^3 + 4 * 2^6` as `(4x, 8y)`.
+/// It is not on the G1 curve, but the subgroup check of `blst` alone accepts it.
+const G1_ISOMORPHIC: &str = "\
+    0000000000000000000000000000000011c418de19dfaa81b902970e74c3a9b8e03c4eaf8343abd84fa67119785bcef55553a103d1ec6bc0beeec02b6c8c1aeb\
+    00000000000000000000000000000000119d803aaa553a586eba37ff1a54fd791ec06da4c77632313877211772c3b326448e3a27b19c5720f153194a362fe9b2";
+/// The generator of G2 moved to the isomorphic curve `y^2 = x^3 + 4 * (1 + i) * 2^6` in the
+/// same way.
+const G2_ISOMORPHIC: &str = "\
+    00000000000000000000000000000000092a8acbc23c2a449820149cb71441471b91eb53e900ec0ad1442d91eb8f45dc2eb00c9aa016efbf52015b230486f6e0\
+    00000000000000000000000000000000017d77c29d46c9b31560575f56ba370f384960b389f3a02ca1d70f0c8dea5eb8712fc44c3a55756068b4f4157411adf7\
+    00000000000000000000000000000000192b737ce76bbcbd84fb7714078ea24f4286fac58b5f64fd34825b67a6f3a6f835d24e65c969144fde9da43045c24007\
+    00000000000000000000000000000000163513173bb9bfc74a4aedcb1ac8aff6f579f86f39b60ab9cc73c2b9c2c3d735db0c693c360ced0d9b493aff82fc2345";
+/// A point of the G1 curve outside the subgroup.
+const G1_NOT_IN_SUBGROUP: &str = "\
+    00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000004\
+    000000000000000000000000000000000a989badd40d6212b33cffc3f3763e9bc760f988c9926b26da9dd85e928483446346b8ed00e1de5d5ea93e354abe706c";
+/// A point of the G2 curve outside the subgroup.
+const G2_NOT_IN_SUBGROUP: &str = "\
+    00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002\
+    00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000000000000000000018c6b864ae17dc9da64203ffefb966306425a7bc6aeb7c75247438372716284a4173830420cd476ba1a365b95bfcec38\
+    00000000000000000000000000000000172e93db764a8400a7d5071b6b6f5de0da2f0f4a063119abca014006b7c40a2cfe291a1924e65db0d6d0fcfbf3bf3d5c";
+/// Modulus of the base field as a padded coordinate.
+const MODULUS: &str = "000000000000000000000000000000001a0111ea397fe69a4b1ba7b6434bacd764774b84f38512bf6730d2a0f6b0f6241eabfffeb153ffffb9feffffffffaaab";
+/// Scalar `1`.
+const ONE: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+
+/// Submits a transaction to the precompile. The standalone runner stays enabled, so the
+/// runner also checks that the standalone engine returns the same result.
+fn call_precompile(
+    runner: &mut utils::AuroraRunner,
+    signer: &mut utils::Signer,
+    address: Address,
+    input: Vec<u8>,
+) -> SubmitResult {
+    runner
+        .submit_with_signer(signer, |nonce| TransactionLegacy {
+            nonce,
+            gas_price: U256::zero(),
+            gas_limit: u64::MAX.into(),
+            to: Some(address),
+            value: Wei::zero(),
+            data: input,
+        })
+        .unwrap()
+}
+
+/// A coordinate equal to `2^382` is not a canonical field element, but its bytes (`0x40`
+/// followed by zeros) are the point at infinity for the NEAR host functions. The contract
+/// has to reject it like the standalone engine does.
+#[test]
+fn test_bls12_381_non_canonical_infinity() {
+    let join = |parts: &[&[u8]]| parts.concat();
+    let g1 = hex::decode(G1).unwrap();
+    let g2 = hex::decode(G2).unwrap();
+    let one = hex::decode(ONE).unwrap();
+    // G1 point with `x = 2^382`.
+    let mut bad_g1 = vec![0; 128];
+    bad_g1[16] = 0x40;
+    // G2 point with `x.c1 = 2^382`: the host functions take `c1` first.
+    let mut bad_g2 = vec![0; 256];
+    bad_g2[80] = 0x40;
+
+    let cases = [
+        (bls12_381::BlsG1Add::ADDRESS, join(&[&bad_g1, &g1])),
+        (bls12_381::BlsG1Msm::ADDRESS, join(&[&bad_g1, &one])),
+        (bls12_381::BlsG2Add::ADDRESS, join(&[&bad_g2, &g2])),
+        (bls12_381::BlsG2Msm::ADDRESS, join(&[&bad_g2, &one])),
+        (bls12_381::BlsPairingCheck::ADDRESS, join(&[&bad_g1, &g2])),
+        (bls12_381::BlsPairingCheck::ADDRESS, join(&[&g1, &bad_g2])),
+    ];
+
+    let (mut runner, mut signer, _) = initialize_transfer();
+    runner.context.prepaid_gas = Gas::MAX;
+
+    for (address, input) in cases {
+        let result = call_precompile(&mut runner, &mut signer, address, input);
+
+        assert_eq!(
+            result.status,
+            TransactionStatus::Other("ERR_BLS12_FP_VALUE".into()),
+            "precompile {address:?}"
+        );
+    }
+}
+
+/// Invalid inputs the standalone engine used to answer differently from the contract: it
+/// accepted points outside the curve in the multiplication and the pairing, and it failed with
+/// another error for the pairing and for an input that is invalid in more than one way.
+#[test]
+fn test_bls12_381_invalid_input_matches_standalone() {
+    const NOT_IN_G1: &str = "ERR_BLS12_ELEMENT_NOT_IN_G1";
+    const NOT_IN_G2: &str = "ERR_BLS12_ELEMENT_NOT_IN_G2";
+    const FP_VALUE: &str = "ERR_BLS12_FP_VALUE";
+    const PADDING: &str = "ERR_BLS12_PADDING";
+
+    let join = |parts: &[&[u8]]| parts.concat();
+    let g1 = hex::decode(G1).unwrap();
+    let g2 = hex::decode(G2).unwrap();
+    let one = hex::decode(ONE).unwrap();
+    let g1_isomorphic = hex::decode(G1_ISOMORPHIC).unwrap();
+    let g2_isomorphic = hex::decode(G2_ISOMORPHIC).unwrap();
+    let g1_not_in_subgroup = hex::decode(G1_NOT_IN_SUBGROUP).unwrap();
+    let g2_not_in_subgroup = hex::decode(G2_NOT_IN_SUBGROUP).unwrap();
+    // The generators with `y + 1` and `y.c0 + 1`: outside the curves and the subgroups.
+    let mut g1_off_curve = g1.clone();
+    g1_off_curve[127] += 1;
+    let mut g2_off_curve = g2.clone();
+    g2_off_curve[191] += 1;
+    // The generators with a non-zero byte in the padding of `x`.
+    let mut g1_padding = g1.clone();
+    g1_padding[0] = 1;
+    let mut g2_padding = g2.clone();
+    g2_padding[0] = 1;
+    // The generator of G1 with `x` replaced by the modulus.
+    let g1_modulus = join(&[&hex::decode(MODULUS).unwrap(), &g1[64..]]);
+
+    let g1_add = bls12_381::BlsG1Add::ADDRESS;
+    let g1_msm = bls12_381::BlsG1Msm::ADDRESS;
+    let g2_add = bls12_381::BlsG2Add::ADDRESS;
+    let g2_msm = bls12_381::BlsG2Msm::ADDRESS;
+    let pairing = bls12_381::BlsPairingCheck::ADDRESS;
+
+    let cases = [
+        // Points outside the curve that pass the subgroup check of `blst`.
+        (g1_msm, join(&[&g1_isomorphic, &one]), NOT_IN_G1),
+        (g2_msm, join(&[&g2_isomorphic, &one]), NOT_IN_G2),
+        (pairing, join(&[&g1_isomorphic, &g2]), FP_VALUE),
+        (pairing, join(&[&g1, &g2_isomorphic]), FP_VALUE),
+        // The contract cannot tell which point of a pairing the host function rejected.
+        (pairing, join(&[&g1_off_curve, &g2]), FP_VALUE),
+        (pairing, join(&[&g1, &g2_off_curve]), FP_VALUE),
+        (pairing, join(&[&g1_not_in_subgroup, &g2]), FP_VALUE),
+        (pairing, join(&[&g1, &g2_not_in_subgroup]), FP_VALUE),
+        // The coordinates of all the points are checked before the points themselves.
+        (g1_add, join(&[&g1_off_curve, &g1_padding]), PADDING),
+        (g1_add, join(&[&g1_off_curve, &g1_modulus]), FP_VALUE),
+        (
+            g1_msm,
+            join(&[&g1_off_curve, &one, &g1_padding, &one]),
+            PADDING,
+        ),
+        (
+            g1_msm,
+            join(&[&g1_not_in_subgroup, &one, &g1_modulus, &one]),
+            FP_VALUE,
+        ),
+        (g2_add, join(&[&g2_off_curve, &g2_padding]), PADDING),
+        (
+            g2_msm,
+            join(&[&g2_off_curve, &one, &g2_padding, &one]),
+            PADDING,
+        ),
+        (pairing, join(&[&g1_off_curve, &g2_padding]), PADDING),
+        (
+            pairing,
+            join(&[&g1, &g2_not_in_subgroup, &g1_padding, &g2]),
+            PADDING,
+        ),
+    ];
+
+    let (mut runner, mut signer, _) = initialize_transfer();
+    runner.context.prepaid_gas = Gas::MAX;
+
+    for (index, (address, input, error)) in cases.into_iter().enumerate() {
+        let result = call_precompile(&mut runner, &mut signer, address, input);
+
+        assert_eq!(
+            result.status,
+            TransactionStatus::Other(error.into()),
+            "case {index}, precompile {address:?}"
+        );
+    }
+}
+
+/// The points `(0, 2)` and `(0, -2)` are on the G1 curve, but outside the subgroup, which the
+/// G1 addition does not check. The `bls12381_p1_sum` host function returns an error for them
+/// before the NEAR protocol version 89: <https://github.com/near/nearcore/pull/14550>.
+/// The vectors with these points are skipped above for that reason. The test sets the
+/// `bls12381_not_in_group_fix` flag of the runtime config, which nearcore 2.15.0 turns on in
+/// the protocol version 89, to check both sides of the activation.
+#[test]
+fn test_bls12_381_g1_add_zero_x() {
+    /// `(0, 2)` plus the generator of G1.
+    const SUM_WITH_G1: &str = "\
+        0000000000000000000000000000000005020378a6838af221e734b3a81940eb3ff19c2a7f8cf26150dfc38fc41c37551dc92bb5593d30d4dfc2ee4bb09ad05b\
+        00000000000000000000000000000000076f64915185eb7884a368612afcdeb1256b5cda1f116babef88edcf9f60ba73c78b7b2b5fdc41d24e605bf15470ee66";
+
+    let g1 = hex::decode(G1).unwrap();
+    let sum_with_g1 = hex::decode(SUM_WITH_G1).unwrap();
+    let infinity = vec![0; 128];
+    // `(0, 2)`
+    let mut plus = vec![0; 128];
+    plus[127] = 2;
+    // `(0, -2)`: `y` is the modulus minus two.
+    let mut minus = [vec![0; 64], hex::decode(MODULUS).unwrap()].concat();
+    minus[127] -= 2;
+
+    let cases = [
+        (&plus, &plus, &minus),
+        (&minus, &minus, &plus),
+        (&plus, &minus, &infinity),
+        (&plus, &infinity, &plus),
+        (&plus, &g1, &sum_with_g1),
+        (&g1, &plus, &sum_with_g1),
+    ];
+
+    for fix in [false, true] {
+        let (mut runner, mut signer, _) = initialize_transfer();
+        runner.context.prepaid_gas = Gas::MAX;
+        Arc::make_mut(&mut runner.wasm_config).bls12381_not_in_group_fix = fix;
+        if !fix {
+            // The standalone engine already returns the sums, so the runner cannot compare
+            // its result with the contract before the fix.
+            runner.standalone_runner = None;
+        }
+
+        for (index, (a, b, sum)) in cases.iter().enumerate() {
+            let input = [a.as_slice(), b.as_slice()].concat();
+            let result = call_precompile(
+                &mut runner,
+                &mut signer,
+                bls12_381::BlsG1Add::ADDRESS,
+                input,
+            );
+
+            if fix {
+                assert_eq!(
+                    utils::unwrap_success_slice(&result),
+                    sum.as_slice(),
+                    "flag {fix}, case {index}"
+                );
+            } else {
+                assert_eq!(
+                    result.status,
+                    TransactionStatus::Other("ERR_BLS12_ELEMENT_NOT_IN_G1".into()),
+                    "flag {fix}, case {index}"
+                );
+            }
+        }
+    }
 }
