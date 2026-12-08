@@ -28,29 +28,21 @@ pub fn encode_g2_point(input: &blst_p2_affine) -> Vec<u8> {
 }
 
 /// Convert the following field elements from byte slices into a `blst_p2_affine` point.
-pub fn decode_and_check_g2(
-    x1: &[u8; 48],
-    x2: &[u8; 48],
-    y1: &[u8; 48],
-    y2: &[u8; 48],
-) -> Result<blst_p2_affine, Bls12381Error> {
-    Ok(blst_p2_affine {
-        x: check_canonical_fp2(x1, x2)?,
-        y: check_canonical_fp2(y1, y2)?,
-    })
+///
+/// The inputs have to be canonical field elements.
+pub fn decode_g2(x1: &[u8; 48], x2: &[u8; 48], y1: &[u8; 48], y2: &[u8; 48]) -> blst_p2_affine {
+    blst_p2_affine {
+        x: decode_fp2(x1, x2),
+        y: decode_fp2(y1, y2),
+    }
 }
 
-/// Checks whether or not the input represents a canonical fp2 field element, returning the field
-/// element if successful.
-pub fn check_canonical_fp2(
-    input_1: &[u8; 48],
-    input_2: &[u8; 48],
-) -> Result<blst_fp2, Bls12381Error> {
-    let fp_1 = fp_from_bendian(input_1)?;
-    let fp_2 = fp_from_bendian(input_2)?;
+/// Converts two canonical field elements into an fp2 field element.
+pub fn decode_fp2(input_1: &[u8; 48], input_2: &[u8; 48]) -> blst_fp2 {
+    let fp_1 = fp_from_bendian(input_1);
+    let fp_2 = fp_from_bendian(input_2);
 
-    let fp2 = blst_fp2 { fp: [fp_1, fp_2] };
-    Ok(fp2)
+    blst_fp2 { fp: [fp_1, fp_2] }
 }
 
 /// Extracts a G2 point in Affine format from a 256 byte slice representation.
@@ -69,8 +61,24 @@ pub fn extract_g2_input(
         input_fps[i] = remove_padding(&input[i * PADDED_FP_LENGTH..(i + 1) * PADDED_FP_LENGTH])?;
     }
 
-    let out = decode_and_check_g2(input_fps[0], input_fps[1], input_fps[2], input_fps[3])?;
+    let out = decode_g2(input_fps[0], input_fps[1], input_fps[2], input_fps[3]);
 
+    // From EIP-2537:
+    //
+    // Error cases:
+    //
+    // * An input is neither a point on the G2 elliptic curve nor the infinity point
+    //
+    // The check is needed with the subgroup check as well: blst_p2_affine_in_g2 expects a point
+    // on the curve and does not check the curve equation. Without it, a subgroup point moved
+    // to an isomorphic curve, `(u^2 * x, u^3 * y)` with `u` from the base field, is accepted.
+    //
+    // SAFETY: out is a blst value.
+    if unsafe { !blst_p2_affine_on_curve(&raw const out) } {
+        return Err(Bls12381Error::ElementNotInG2);
+    }
+
+    // NB: There is no subgroup check for the G2 addition precompile.
     if subgroup_check {
         // NB: Subgroup checks
         //
@@ -84,23 +92,9 @@ pub fn extract_g2_input(
         //
         // As endomorphism acceleration requires input on the correct subgroup, implementers MAY
         // use endomorphism acceleration.
-        if unsafe { !blst_p2_affine_in_g2(&raw const out) } {
-            return Err(Bls12381Error::ElementNotInG2);
-        }
-    } else {
-        // From EIP-2537:
-        //
-        // Error cases:
-        //
-        // * An input is neither a point on the G2 elliptic curve nor the infinity point
-        //
-        // NB: There is no subgroup check for the G2 addition precompile.
-        //
-        // We use blst_p2_affine_on_curve instead of blst_p2_affine_in_g2 because the latter performs
-        // the subgroup check.
         //
         // SAFETY: out is a blst value.
-        if unsafe { !blst_p2_affine_on_curve(&raw const out) } {
+        if unsafe { !blst_p2_affine_in_g2(&raw const out) } {
             return Err(Bls12381Error::ElementNotInG2);
         }
     }

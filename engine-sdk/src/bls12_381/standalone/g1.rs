@@ -22,19 +22,13 @@ pub fn encode_g1_point(input: *const blst_p1_affine) -> Vec<u8> {
 /// Returns a `blst_p1_affine` from the provided byte slices, which represent the x and y
 /// affine coordinates of the point.
 ///
-/// If the x or y coordinate do not represent a canonical field element, an error is returned.
-///
-/// See [`fp_from_bendian`] for more information.
-pub fn decode_and_check_g1(
-    p0_x: &[u8; 48],
-    p0_y: &[u8; 48],
-) -> Result<blst_p1_affine, Bls12381Error> {
-    let out = blst_p1_affine {
-        x: fp_from_bendian(p0_x)?,
-        y: fp_from_bendian(p0_y)?,
-    };
-
-    Ok(out)
+/// The coordinates have to be canonical field elements. See [`fp_from_bendian`] for more
+/// information.
+pub fn decode_g1(p0_x: &[u8; 48], p0_y: &[u8; 48]) -> blst_p1_affine {
+    blst_p1_affine {
+        x: fp_from_bendian(p0_x),
+        y: fp_from_bendian(p0_y),
+    }
 }
 
 /// Extracts a G1 point in Affine format from a 128 byte slice representation.
@@ -50,8 +44,24 @@ pub fn extract_g1_input(
 
     let input_p0_x = remove_padding(&input[..PADDED_FP_LENGTH])?;
     let input_p0_y = remove_padding(&input[PADDED_FP_LENGTH..G1_INPUT_ITEM_LENGTH])?;
-    let out = decode_and_check_g1(input_p0_x, input_p0_y)?;
+    let out = decode_g1(input_p0_x, input_p0_y);
 
+    // From EIP-2537:
+    //
+    // Error cases:
+    //
+    // * An input is neither a point on the G1 elliptic curve nor the infinity point
+    //
+    // The check is needed with the subgroup check as well: blst_p1_affine_in_g1 expects a point
+    // on the curve and does not check the curve equation. Without it, a subgroup point moved
+    // to an isomorphic curve, `(u^2 * x, u^3 * y)`, is accepted.
+    //
+    // SAFETY: out is a blst value.
+    if unsafe { !blst_p1_affine_on_curve(&raw const out) } {
+        return Err(Bls12381Error::ElementNotInG1);
+    }
+
+    // NB: There is no subgroup check for the G1 addition precompile.
     if subgroup_check {
         // NB: Subgroup checks
         //
@@ -65,23 +75,9 @@ pub fn extract_g1_input(
         //
         // As endomorphism acceleration requires input on the correct subgroup, implementers MAY
         // use endomorphism acceleration.
-        if unsafe { !blst_p1_affine_in_g1(&raw const out) } {
-            return Err(Bls12381Error::ElementNotInG1);
-        }
-    } else {
-        // From EIP-2537:
-        //
-        // Error cases:
-        //
-        // * An input is neither a point on the G1 elliptic curve nor the infinity point
-        //
-        // NB: There is no subgroup check for the G1 addition precompile.
-        //
-        // We use blst_p1_affine_on_curve instead of blst_p1_affine_in_g1 because the latter performs
-        // the subgroup check.
         //
         // SAFETY: out is a blst value.
-        if unsafe { !blst_p1_affine_on_curve(&raw const out) } {
+        if unsafe { !blst_p1_affine_in_g1(&raw const out) } {
             return Err(Bls12381Error::ElementNotInG1);
         }
     }
