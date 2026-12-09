@@ -387,6 +387,26 @@ mod tests {
                 "ERR_BN_AFFINE_G_FAILED_TO_CREATE"
             )))
         ));
+
+        // coordinate is not a field element fail
+        let input = hex::decode(
+            "\
+            30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd47\
+            0000000000000000000000000000000000000000000000000000000000000000\
+            0000000000000000000000000000000000000000000000000000000000000000\
+            0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        .unwrap();
+
+        let res =
+            Bn256Add::<Byzantium>::new().run(&input, Some(EthGas::new(500)), &new_context(), false);
+
+        assert!(matches!(
+            res,
+            Err(ExitError::Other(Borrowed(
+                "ERR_BN_FIELD_POINT_NOT_A_MEMBER"
+            )))
+        ));
     }
 
     #[test]
@@ -561,6 +581,31 @@ mod tests {
             1111111111111111111111111111111111111111111111111111111111111111\
             1111111111111111111111111111111111111111111111111111111111111111\
             1111111111111111111111111111111111111111111111111111111111111111",
+        )
+        .unwrap();
+
+        let res = Bn256Pair::<Byzantium>::new().run(
+            &input,
+            Some(EthGas::new(260_000)),
+            &new_context(),
+            false,
+        );
+        assert!(matches!(
+            res,
+            Err(ExitError::Other(Borrowed(
+                "ERR_BN_AFFINE_G_FAILED_TO_CREATE"
+            )))
+        ));
+
+        // G2 point is on the curve but not in the subgroup fail
+        let input = hex::decode(
+            "\
+            0000000000000000000000000000000000000000000000000000000000000001\
+            0000000000000000000000000000000000000000000000000000000000000002\
+            0000000000000000000000000000000000000000000000000000000000000000\
+            0000000000000000000000000000000000000000000000000000000000000001\
+            0d1271953ed9ea0836846e70a1934187998c7f790cb4d7511b7f8da82de048a4\
+            2869111d5381f072f8e2728fdb825a51aadd70e52c9830e9ab4b871c0531f1bb",
         )
         .unwrap();
 
