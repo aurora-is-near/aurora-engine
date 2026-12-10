@@ -2067,10 +2067,13 @@ impl<I: IO + Copy, M: ModExpAlgorithm> Backend for Engine<'_, I, M> {
         let index = H256::zero();
         // First we're checking cache to not produce read-storage operation
         let address = Address::new(address);
+        // Only a non-zero cached value proves that the slot is stored: `storage` also caches
+        // the zero it returns for an absent slot.
         if self
             .contract_storage_cache
             .borrow()
-            .contains_key(&(address, index))
+            .get(&(address, index))
+            .is_some_and(|value| !value.is_zero())
         {
             return false;
         }
@@ -2879,6 +2882,102 @@ mod tests {
         let actual_value = engine.storage(origin.raw(), index);
         assert_eq!(expected_value, actual_value);
         assert!(!engine.is_empty_storage(origin.raw()));
+    }
+
+    #[test]
+    fn test_storage_is_empty_after_reading_absent_slot() {
+        let origin = Address::zero();
+        let current_account_id = AccountId::default();
+        let env = Fixed::default();
+        let storage = RefCell::new(Storage::default());
+        let mut io = StoragePointer(&storage);
+        let engine: Engine<_> =
+            Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
+
+        let index = H256::zero();
+        // Reading an absent slot caches its zero value
+        assert_eq!(engine.storage(origin.raw(), index), H256::zero());
+        let cache_val = engine
+            .contract_storage_cache
+            .borrow()
+            .contains_key(&(origin, index));
+        assert!(cache_val);
+        // The cached zero is not stored data
+        assert!(engine.is_empty_storage(origin.raw()));
+        // Reading another absent slot changes nothing either
+        assert_eq!(
+            engine.storage(origin.raw(), H256::from_low_u64_be(1)),
+            H256::zero()
+        );
+        assert!(engine.is_empty_storage(origin.raw()));
+        // With a zero in the cache the answer still comes from the storage
+        let generation = get_generation(&io, &origin);
+        let value = H256::from_low_u64_be(1);
+        set_storage(&mut io, &origin, &index, &value, generation);
+        assert!(!engine.is_empty_storage(origin.raw()));
+    }
+
+    /// A creation that reads its own slot 0 and reverts leaves no storage behind, so the
+    /// same address can be created by a later `CREATE2` of the same transaction (EIP-7610).
+    #[test]
+    fn test_create2_succeeds_after_failed_creation_that_read_storage() {
+        // SLOAD(0), then revert without value or deploy the one-byte code `STOP` with value.
+        let init_code = [
+            0x60, 0x00, 0x54, 0x50, // PUSH1 0, SLOAD, POP
+            0x34, 0x60, 0x0d, 0x57, // CALLVALUE, PUSH1 13, JUMPI
+            0x60, 0x00, 0x60, 0x00, 0xfd, // PUSH1 0, PUSH1 0, REVERT
+            0x5b, 0x60, 0x01, 0x60, 0x00, 0xf3, // JUMPDEST, PUSH1 1, PUSH1 0, RETURN
+        ];
+        let init_len = u8::try_from(init_code.len()).unwrap();
+        // CREATE2(value, 0, init code length, salt 0), then MSTORE(result offset, address).
+        let create2 = |value: u8, result_offset: u8| {
+            let create = [0x60, 0x00, 0x60, init_len, 0x60, 0x00, 0x60, value, 0xf5];
+            let store = [0x60, result_offset, 0x52];
+            [create.as_slice(), store.as_slice()].concat()
+        };
+        // CODECOPY(0, init code offset, init code length); the offset is set below.
+        let mut factory_code = vec![0x60, init_len, 0x60, 0x00, 0x60, 0x00, 0x39];
+        factory_code.extend(create2(0, 0x20));
+        factory_code.extend(create2(1, 0x40));
+        // RETURN(0x20, 0x40): both results.
+        factory_code.extend([0x60, 0x40, 0x60, 0x20, 0xf3]);
+        factory_code[3] = u8::try_from(factory_code.len()).unwrap();
+        factory_code.extend(init_code);
+
+        let origin = Address::zero();
+        let factory = make_address(1, 1);
+        let current_account_id = AccountId::default();
+        let env = Fixed::default();
+        let storage = RefCell::new(Storage::default());
+        let mut io = StoragePointer(&storage);
+        set_code(&mut io, &factory, &factory_code);
+        set_nonce(&mut io, &factory, &U256::one());
+        set_balance(&mut io, &factory, &Wei::new_u64(1));
+        let mut engine: Engine<_> =
+            Engine::new_with_state(EngineState::default(), origin, current_account_id, io, &env);
+
+        let mut handler = Noop;
+        let args = CallArgs::V2(FunctionCallArgsV2 {
+            contract: factory,
+            value: RawU256::default(),
+            input: Vec::new(),
+        });
+        let result = engine.call_with_args(args, &mut handler).unwrap();
+        let TransactionStatus::Succeed(output) = result.status else {
+            panic!("unexpected status: {:?}", result.status);
+        };
+
+        assert_eq!(output.len(), 64);
+        // The first creation reverted
+        assert_eq!(output[..32], [0; 32]);
+        // The second one is not a collision
+        assert_eq!(output[32..44], [0; 12]);
+        assert_ne!(output[44..], [0; 20]);
+        let created = Address::try_from_slice(&output[44..]).unwrap();
+        assert_eq!(get_code(&io, &created), [0x00]);
+        assert_eq!(get_nonce(&io, &created), U256::one());
+        assert_eq!(get_balance(&io, &created), Wei::new_u64(1));
+        assert_eq!(get_balance(&io, &factory), Wei::zero());
     }
 
     #[test]
