@@ -127,7 +127,7 @@ fn repro_Emufid2() {
         input_path: "src/tests/res/input_Emufid2.hex",
         // Osaka EIP-7883 re-prices the 34 MODEXP (0x05) calls of this tx: +57_900 vs Prague.
         evm_gas_used: 1_214_264,
-        near_gas_used: 117,
+        near_gas_used: 124,
     });
 }
 

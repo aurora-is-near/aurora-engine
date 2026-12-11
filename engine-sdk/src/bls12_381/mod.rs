@@ -55,7 +55,31 @@ impl AsRef<&'static str> for Bls12381Error {
     }
 }
 
-/// Removes zeros with which the precompile inputs are left padded to 64 bytes.
+/// Base field modulus in big-endian non-Montgomery form.
+const MODULUS_REPR: [u8; FP_LENGTH] = [
+    0x1a, 0x01, 0x11, 0xea, 0x39, 0x7f, 0xe6, 0x9a, 0x4b, 0x1b, 0xa7, 0xb6, 0x43, 0x4b, 0xac, 0xd7,
+    0x64, 0x77, 0x4b, 0x84, 0xf3, 0x85, 0x12, 0xbf, 0x67, 0x30, 0xd2, 0xa0, 0xf6, 0xb0, 0xf6, 0x24,
+    0x1e, 0xab, 0xff, 0xfe, 0xb1, 0x53, 0xff, 0xff, 0xb9, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xaa, 0xab,
+];
+
+/// Checks if the input is a valid big-endian representation of a field element.
+fn is_valid_be(input: &[u8; FP_LENGTH]) -> bool {
+    for (i, modul) in input.iter().zip(MODULUS_REPR.iter()) {
+        match i.cmp(modul) {
+            core::cmp::Ordering::Greater => return false,
+            core::cmp::Ordering::Less => return true,
+            core::cmp::Ordering::Equal => {}
+        }
+    }
+    // false if matching the modulus
+    false
+}
+
+/// Removes zeros with which the precompile inputs are left padded to 64 bytes
+/// and checks that the rest is a canonical field element.
+// Not inlined: the contract calls it for every coordinate, and a copy of the range check
+// at each call site costs about 1.5 KB of WASM.
+#[inline(never)]
 pub fn remove_padding(input: &[u8]) -> Result<&[u8; FP_LENGTH], Bls12381Error> {
     if input.len() != PADDED_FP_LENGTH {
         return Err(Bls12381Error::Padding);
@@ -66,7 +90,57 @@ pub fn remove_padding(input: &[u8]) -> Result<&[u8; FP_LENGTH], Bls12381Error> {
         return Err(Bls12381Error::Padding);
     }
     // SAFETY: we checked PADDED_FP_LENGTH
-    input[PADDING_LENGTH..]
+    let fp = input[PADDING_LENGTH..]
         .try_into()
-        .map_err(|_| Bls12381Error::Padding)
+        .map_err(|_| Bls12381Error::Padding)?;
+    // The NEAR host functions read the three top bits of a point's first byte as
+    // flags: `0x40` followed by zeros is the point at infinity. A canonical field
+    // element is below `2^381`, so it never sets them.
+    if !is_valid_be(fp) {
+        return Err(Bls12381Error::InvalidFpValue);
+    }
+
+    Ok(fp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Bls12381Error, FP_LENGTH, MODULUS_REPR, PADDED_FP_LENGTH, remove_padding};
+
+    fn padded(fp: &[u8; FP_LENGTH]) -> [u8; PADDED_FP_LENGTH] {
+        let mut input = [0; PADDED_FP_LENGTH];
+        input[PADDED_FP_LENGTH - FP_LENGTH..].copy_from_slice(fp);
+        input
+    }
+
+    #[test]
+    fn test_remove_padding_accepts_canonical_fp() {
+        let zero = [0; FP_LENGTH];
+        assert_eq!(remove_padding(&padded(&zero)), Ok(&zero));
+
+        let mut max = MODULUS_REPR;
+        max[FP_LENGTH - 1] -= 1;
+        assert_eq!(remove_padding(&padded(&max)), Ok(&max));
+    }
+
+    #[test]
+    fn test_remove_padding_rejects_non_canonical_fp() {
+        let mut above_modulus = MODULUS_REPR;
+        above_modulus[FP_LENGTH - 1] += 1;
+        // `0x40` followed by zeros is the point at infinity for the NEAR host functions.
+        let mut infinity_flag = [0; FP_LENGTH];
+        infinity_flag[0] = 0x40;
+
+        for fp in [
+            MODULUS_REPR,
+            above_modulus,
+            infinity_flag,
+            [0xff; FP_LENGTH],
+        ] {
+            assert_eq!(
+                remove_padding(&padded(&fp)),
+                Err(Bls12381Error::InvalidFpValue)
+            );
+        }
+    }
 }

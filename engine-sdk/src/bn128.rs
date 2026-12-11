@@ -41,6 +41,9 @@ pub const MUL_INPUT_LEN: usize = G1_LEN + SCALAR_LEN;
 /// (128 bytes).
 pub const PAIR_ELEMENT_LEN: usize = G1_LEN + G2_LEN;
 
+#[cfg(any(feature = "contract", test))]
+mod validation;
+
 #[cfg(not(feature = "contract"))]
 mod utils {
     use ark_bn254::{Bn254, Fq, Fq2, Fr, G1Affine, G1Projective, G2Affine};
@@ -311,6 +314,11 @@ pub fn alt_bn128_g1_sum(input_bytes: &[u8]) -> Result<[u8; 64], Bn254Error> {
     // Register ID to store the result
     const REGISTER_ID: u64 = 1;
 
+    // The host function aborts the whole receipt on an invalid point, so the points are checked
+    // here to fail only the precompile call.
+    validation::validate_g1_point(input_bytes)?;
+    validation::validate_g1_point(input_bytes.get(G1_LEN..).unwrap_or_default())?;
+
     let mut bytes = [0u8; BUFFER_LEN];
 
     // --- Process P1 (First 64 bytes of input) ---
@@ -373,6 +381,11 @@ pub fn alt_bn128_g1_scalar_multiple(input_bytes: &[u8]) -> Result<[u8; 64], Bn25
         0xb85045b68181585d,
         0x30644e72e131a029,
     ]);
+
+    // The host function aborts the whole receipt on an invalid point, so the point is checked
+    // here to fail only the precompile call.
+    validation::validate_g1_point(input_bytes)?;
+
     let mut bytes = [0u8; BUFFER_LEN];
 
     // 1. Process Point G1 (First 64 bytes)
@@ -435,6 +448,13 @@ pub fn alt_bn128_pairing(input_bytes: &[u8]) -> Result<bool, Bn254Error> {
     // Validate input length
     if !input_bytes.len().is_multiple_of(PAIR_ELEMENT_LEN) {
         return Err(Bn254Error::InvalidPairLength);
+    }
+
+    // The host function aborts the whole receipt on an invalid point, so the points are checked
+    // here to fail only the precompile call.
+    for pair in input_bytes.as_chunks::<PAIR_ELEMENT_LEN>().0 {
+        validation::validate_g1_point(pair)?;
+        validation::validate_g2_point(&pair[G1_LEN..])?;
     }
 
     let mut bytes = {

@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Reduced the NEAR gas of EVM transactions by reusing the sender's validated nonce and balance, deferring storage generation reads until they are needed, and using the applied nonce and balance when checking whether an account is empty. A plain transfer went from 3.16 to 2.85 Tgas. The four replay scenarios with updated gas expectations saved 3.25 to 4.69 Tgas.
 
+### Fixes
+
+- Fixed the `alt_bn128` precompiles (`0x06`, `0x07`, `0x08`) aborting the whole NEAR receipt on an invalid point.
+
 ## [3.12.0] 2026-11-25
 
 ### Additions
