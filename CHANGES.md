@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixes
+
+- Fixed the EIP-7610 storage check of contract creation: a slot that was only read during the transaction no longer counts as stored data. A `CREATE2` could fail with `CreateCollision` when an earlier creation at the same address had read its storage slot 0 and reverted in the same transaction; it now runs. This changes the outcome of such transactions, including on replay, by [@mrLSD].
+
 ### Changes
 
 - Reduced the NEAR gas of EVM transactions by reusing the sender's validated nonce and balance, deferring storage generation reads until they are needed, and using the applied nonce and balance when checking whether an account is empty. A plain transfer went from 3.16 to 2.85 Tgas. The four replay scenarios with updated gas expectations saved 3.25 to 4.69 Tgas.
